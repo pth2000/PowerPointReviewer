@@ -20,6 +20,7 @@ from qfluentwidgets import (
     SubtitleLabel,
 )
 
+from app.ai_studio.script import ScriptDocument
 from app.app_context import AppContext
 from app.audio import cache as audio_cache
 from app.documents import export as exporters
@@ -29,8 +30,8 @@ from app.project.model import UnavailableReason
 from engines.defs import ENGINE_DEFS
 from toolsInterface import Ui_toolsInterface
 from ui import icons, theme
+from ui.dialogs.ai_studio import AIStudioDialog
 from ui.dialogs.audio_merge_dialog import AudioMergeDialog
-from ui.dialogs.rewrite_dialog import RewriteDialog
 from ui.widget_state import set_enabled
 
 
@@ -132,15 +133,16 @@ class ToolsInterface(QWidget, Ui_toolsInterface):
             help_text='选中片段即可试听，调整效果确认采用后用于正常播放和导出。')
         self.processing_cards.append(self.audio_review_card)
 
-        self.ai_rewrite_card = self.add_card(
-            'AI 优化',
-            '纠正易错读法，优化讲稿表达',
-            [('前往优化', self.open_rewrite_dialog)],
+        self.ai_studio_card = self.add_card(
+            'AI 讲稿审校',
+            '纠正易错读法、润色表达、选词推荐读法与词典管理',
+            [('打开工作台', self.open_ai_studio_dialog)],
+            primary_first=True,
             icon=icons.FluentSystemIcon.EDIT,
-            help_text='可通过兼容 OpenAI 的接口处理，也可导出含提示词的任务，在其他 AI 中处理后导回审查。'
-                      '优化结果经确认后才会应用。',
+            help_text='支持朗读纠错、口语顺稿、精简提炼及自定义场景。'
+                      '选中词语可获取多种推荐读法并直接试听，也支持个人词典与外部 AI 协作，确认后才会写回讲稿。',
         )
-        self.processing_cards.append(self.ai_rewrite_card)
+        self.processing_cards.append(self.ai_studio_card)
 
         self.add_section('导出')
 
@@ -234,35 +236,66 @@ class ToolsInterface(QWidget, Ui_toolsInterface):
             return
         self.reviewer_page.open_audio_review()
 
-    def open_rewrite_dialog(self):
-        """打开逐页改写对照框，并将用户确认的结果写回主页。"""
+    def open_ai_studio_dialog(self):
+        """打开 AI 讲稿审校工作台，并将确认结果写回主页。"""
         if not self.require_project():
             return
 
         page = self.reviewer_page
-        dialog = RewriteDialog(self.project.reading_notes(), self.project.mark, self.ctx.app_settings, self)
+        notes = self.project.reading_notes()
+        source = self.project.presentation_path or self.project.note_file_path or self.project.session_record_path
+        identity = str(source) if source else 'notes:' + ScriptDocument(notes, self.project.mark).revision
+        dialog = AIStudioDialog(
+            notes,
+            self.project.mark,
+            self.ctx.app_settings,
+            self,
+            cache_identity=identity,
+            tts_engine=self.ctx.tts_engine,
+            playback_bus=self.ctx.playback_bus,
+            on_settings_changed=self.ctx.config.save_later,
+        )
 
         accepted = dialog.exec()
-        # 弹窗中可能只修改了接口或风格，即使未采用结果也应保存这些设置。
         self.ctx.config.save_later()
         if not accepted:
+            dialog.deleteLater()
             return
 
-        applied = page.apply_rewritten_notes(dialog.get_applied())
+        if ScriptDocument(self.project.reading_notes(), self.project.mark).revision != dialog.document.revision:
+            dialog.deleteLater()
+            self.create_warning_info_bar('讲稿已更新', '请按当前讲稿重新审校后再应用。')
+            return
+
+        mapping = dialog.get_applied_notes()
+        is_rollback = dialog.is_rollback()
+        before = {number: notes[number] for number in mapping if number in notes}
+        applied = page.apply_rewritten_notes(mapping)
         if applied < 0:
+            dialog.deleteLater()
+            self.create_warning_info_bar('讲稿未写回', '重新打开讲稿审校可继续处理。')
             return
         if applied == 0:
-            self.create_warning_info_bar('未写回任何内容', '改写结果为空或页码不匹配')
+            dialog.deleteLater()
+            self.create_warning_info_bar('没有新的调整', '当前讲稿与所选结果一致。')
             return
 
-        self.goto_reviewer(f'已更新 {applied} 页讲稿，正在重新合成受影响的音频')
+        after_rev = ScriptDocument(self.project.reading_notes(), self.project.mark).revision
+        if is_rollback:
+            dialog.record_rollback(after_rev)
+        else:
+            dialog.record_application(before, after_rev)
+        dialog.deleteLater()
+
+        summary = f'已撤回 {applied} 页讲稿修改。' if is_rollback else f'已应用 {applied} 页审校调整。'
+        self.goto_reviewer(summary)
 
     def goto_reviewer(self, message: str):
         """返回主页，并展示后续音频生成状态。"""
         window = self.window()
         if hasattr(window, 'switchTo'):
             window.switchTo(self.reviewer_page)
-        self.reviewer_page.create_success_info_bar('已开始重新合成', message)
+        self.reviewer_page.create_success_info_bar('讲稿已更新', message)
 
     # 共用前置检查
 

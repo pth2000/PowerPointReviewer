@@ -27,7 +27,7 @@ from tasks.audio_generation_task import AudioGenerationTask, GenerationResult
 from tasks.preview_task import PreviewTask
 from tts_engine import TTSEngine
 from ui import theme
-from ui.dialogs.rewrite_dialog import RewriteDialog
+from ui.dialogs.ai_studio import AIStudioDialog
 from ui.dialogs.session_history_dialog import SessionHistoryDialog
 from ui.pages.reviewer_page import MissingAudioError, PPTReviewer
 from ui.pages.settings_page import SettingInterface
@@ -40,9 +40,9 @@ class WorkflowAuditTests(QtTestCase):
         self.ctx.app_settings.set('script_comments_enabled', True)
         self.page.project.notes[1] = '// 教学提醒●\n第一页\n// 资料'
         self.page.project.split_notes(comments_enabled=self.page.ctx.app_settings.get('script_comments_enabled'))
-        with patch('ui.pages.tools_page.RewriteDialog') as dialog:
+        with patch('ui.pages.tools_page.AIStudioDialog') as dialog:
             dialog.return_value.exec.return_value = False
-            self.tools.open_rewrite_dialog()
+            self.tools.open_ai_studio_dialog()
         self.assertEqual(dialog.call_args.args[0], {1: '第一页', 3: '第三页'})
         with patch.object(self.tools, 'choose_export_dir', return_value=self.root), \
              patch.object(self.tools, 'get_ppt_path', return_value=self.source):
@@ -517,17 +517,19 @@ class WorkflowAuditTests(QtTestCase):
         host.ppt_r.import_file.assert_called_once_with('D:/lecture.pptx')
 
     def test_ai_close_requests_cancellation_without_blocking_or_closing_running_worker(self):
-        dialog = RewriteDialog({1: '讲稿'}, '●', AppSettings())
+        dialog = AIStudioDialog({1: '讲稿'}, '●', AppSettings())
         self.addCleanup(dialog.deleteLater)
-        dialog.task = Mock()
-        dialog.task.isRunning.return_value = True
+        worker = Mock()
+        worker.isInterruptionRequested.return_value = True
+        dialog._running_task = worker
         dialog.reject()
-        dialog.task.cancel.assert_called_once()
-        dialog.task.wait.assert_not_called()
-        self.assertTrue(dialog._closing)
-        self.assertFalse(dialog.cancel_task_button.isEnabled())
-        dialog.task = None
-        dialog._worker_finished()
+        worker.requestInterruption.assert_called_once()
+        worker.wait.assert_not_called()
+        self.assertEqual(dialog._pending_close_code, dialog.DialogCode.Rejected)
+        self.assertFalse(dialog.stop_btn.isEnabled())
+        dialog._on_task_finished()
+        worker.deleteLater.assert_called_once()
+        self.assertIsNone(dialog._running_task)
 
 
 class EngineSnapshotTests(QtTestCase):

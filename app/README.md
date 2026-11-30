@@ -9,7 +9,7 @@
 | `audio/` | 音频缓存、解码、效果处理、片段调整与播放协调 |
 | `presentation/` | PPT 关联、备注监听、动画校验、放映控制和静态页面导出 |
 | `video/` | PowerPoint 视频导出、OBS 录制、配音时间轴与字幕封装 |
-| `ai/` | AI 服务请求与讲稿改写 |
+| `ai_studio/` | AI 讲稿审校、多协议大模型请求与词典/场景管理 |
 | `updates/` | 更新检查、镜像下载和更新安装 |
 
 根目录中的 `app_context.py`、`window.py` 负责应用装配；`paths.py`、`settings_store.py`、`logging_setup.py` 和 `hotkeys.py` 提供应用级基础服务。

@@ -16,6 +16,9 @@ from qfluentwidgets import Action, RoundMenu, ToolTip, ToolTipFilter
 from qfluentwidgets.components.widgets.tool_tip import ItemViewToolTipDelegate, ItemViewToolTipType
 from qt_test_case import QtTestCase
 
+from app.documents.statistics import build_statistics
+from ui.dialogs.script_statistics_dialog import ScriptStatisticsDialog
+from ui.playback_controls import PlaybackControls
 from ui.tooltips import install_fluent_tooltips
 
 
@@ -106,6 +109,26 @@ class FluentToolTipTests(QtTestCase):
         self.assertEqual(self.manager._tooltip.text(), '整体说明')
         self.assertIs(self.manager._target.widget, parent)
 
+    def test_locked_playback_sides_share_the_same_fluent_tooltip(self):
+        controls = PlaybackControls(self.window)
+        controls.resize(700, 80)
+        controls.show()
+        controls.set_countdown_available(True, locked=True)
+        controls.sync_switch.setEnabled(False)
+        controls.set_sync_hint(controls.countdown_button.toolTip())
+        self.qt.processEvents()
+        tooltip = None
+        for widget in (controls.countdown_button, controls.countdown_label, controls.sync_label,
+                       controls.sync_switch, controls.sync_switch.indicator, controls.sync_group):
+            self.help(widget)
+            current = self.manager._tooltip
+            self.assertIsInstance(current, ToolTip)
+            self.assertTrue(current.isVisible())
+            self.assertEqual(current.text(), '请先停止播放，再修改此设置。')
+            if tooltip is not None:
+                self.assertIs(current, tooltip)
+            tooltip = current
+
     def table(self):
         table = QTableWidget(2, 2, self.window)
         table.setGeometry(30, 60, 400, 200)
@@ -186,6 +209,36 @@ class FluentToolTipTests(QtTestCase):
         self.help(table.viewport(), table.visualItemRect(table.item(0, 0)).center())
         self.qt.sendEvent(table.viewport(), QEvent(QEvent.Type.Leave))
         self.assertFalse(tooltip.isVisible())
+
+    def test_statistics_rows_show_their_page_script_in_fluent_tooltip(self):
+        text = '<PHY> 与单位说明。\n\n第二段●' + '这是较长的讲稿正文。' * 30
+        notes = {2: '\n' + text + '\r\n \n', 7: '第七页讲稿\n\n', 9: ' \r\n\t'}
+        statistics = build_statistics(notes, [{'page': 2}, {'page': 7}])
+        dialog = ScriptStatisticsDialog(statistics, self.window)
+        try:
+            dialog.show()
+            self.qt.processEvents()
+            table = dialog.table
+            for row, page in enumerate(notes):
+                for column in range(table.columnCount()):
+                    self.assertEqual(table.item(row, column).toolTip(), notes[page].strip())
+            self.assertEqual(statistics.pages[0].text, notes[2])
+            self.help(table.viewport(), table.visualItemRect(table.item(0, 1)).center())
+            QTest.qWait(350)
+            tooltip = table.itemDelegate().tooltipDelegate._tooltip
+            self.assertIsInstance(tooltip, ToolTip)
+            self.assertEqual(tooltip.text(), text)
+            self.assertEqual(tooltip.label.textFormat(), Qt.TextFormat.PlainText)
+            self.assertTrue(tooltip.label.wordWrap())
+            self.assertLessEqual(tooltip.label.width(), 560)
+            self.help(table.viewport(), table.visualItemRect(table.item(1, 2)).center())
+            QTest.qWait(350)
+            self.assertEqual(tooltip.text(), notes[7].strip())
+            self.help(table.viewport(), table.visualItemRect(table.item(2, 0)).center())
+            self.assertFalse(tooltip.isVisible())
+        finally:
+            dialog.close()
+            dialog.deleteLater()
 
     def test_deleted_source_before_delay_is_safe_and_focus_is_preserved(self):
         label = self.label()

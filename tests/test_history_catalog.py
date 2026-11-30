@@ -2,14 +2,17 @@
 
 import json
 import tempfile
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
 
 from PySide6.QtCore import QEventLoop, QTimer
+from PySide6.QtTest import QSignalSpy
 from qt_test_case import QtTestCase
 
 from app import paths
+from app.audio import cache as audio_cache
 from app.project import history_catalog
 from ui.dialogs.session_history_dialog import SessionHistoryDialog
 
@@ -121,4 +124,107 @@ class HistoryCatalogTests(QtTestCase):
             self.assertGreater(len(ticks), 3)
             self.assertTrue(dialog._closing)
             self.assertLess(dialog.table.rowCount(), 200)
+
+    def test_cleanup_runs_in_background_preserves_selection_and_reports_result(self):
+        self.record('课程')
+        dialog = self.dialog()
+        selected = dialog.selected_record_paths()
+        dialog.active_cache_keys = {'active'}
+        release = threading.Event()
+        self.addCleanup(release.set)
+        threads, ticks = [], []
+
+        def cleanup(keys, *, should_cancel):
+            threads.append(threading.get_ident())
+            self.assertEqual(keys, frozenset({'active'}))
+            if not release.wait(3):
+                raise TimeoutError('界面没有继续处理事件')
+            self.assertFalse(should_cancel())
+            return 2, 3 * 1024 ** 3
+
+        timer = QTimer()
+        timer.timeout.connect(lambda: ticks.append(1))
+        timer.start(5)
+        try:
+            with patch.object(audio_cache, 'clear_orphans', side_effect=cleanup) as clean, \
+                 patch.object(dialog, '_show_success') as success:
+                dialog.clean_orphan_audio()
+                dialog.clean_orphan_audio()
+                self.assertEqual(dialog.clean_button.text(), '正在清理…')
+                for button in (dialog.clean_button, dialog.refresh_button, dialog.open_button,
+                               dialog.link_ppt_button, dialog.delete_button):
+                    self.assertFalse(button.isEnabled())
+                QTimer.singleShot(80, release.set)
+                self.wait_for_history(dialog)
+                clean.assert_called_once()
+                self.assertNotEqual(threads, [threading.get_ident()])
+                self.assertGreater(len(ticks), 3)
+                success.assert_called_once_with('清理完成', '已删除 2 条闲置音频，释放 3.0 GB')
+            self.assertEqual(dialog.selected_record_paths(), selected)
+            self.assertEqual(dialog.clean_button.text(), '清理闲置音频')
+            self.assertTrue(dialog.clean_button.isEnabled())
+            self.assertTrue(dialog.open_button.isEnabled())
+        finally:
+            release.set()
+            timer.stop()
+            self.wait_for_history(dialog)
+
+    def test_cleanup_failure_restores_controls_and_reports_error(self):
+        dialog = self.dialog()
+        with patch.object(audio_cache, 'clear_orphans', side_effect=OSError('disk unavailable')), \
+             patch.object(dialog, '_show_error') as error, \
+             patch.object(dialog, '_show_success') as success:
+            dialog.clean_orphan_audio()
+            self.wait_for_history(dialog)
+            error.assert_called_once_with('清理失败', 'disk unavailable')
+            success.assert_not_called()
+        self.assertFalse(dialog._cleaning)
+        self.assertTrue(dialog.clean_button.isEnabled())
+        self.assertEqual(dialog.clean_button.text(), '清理闲置音频')
+
+    def test_interrupted_reference_scan_does_not_delete_cache_files(self):
+        self.record('课程', items=[{'cache_key': 'used'}])
+        for name in ('used.wav', 'orphan.wav'):
+            (paths.AUDIO_CACHE_DIR / name).write_bytes(b'audio')
+        cancelled = threading.Event()
+        read = audio_cache.keys_of_record
+
+        def interrupt_after_read(*args, **kwargs):
+            result = read(*args, **kwargs)
+            cancelled.set()
+            return result
+
+        with patch.object(paths, 'SESSION_DIR', self.history), \
+             patch.object(audio_cache, 'keys_of_record', side_effect=interrupt_after_read):
+            with self.assertRaises(InterruptedError):
+                audio_cache.clear_orphans(should_cancel=cancelled.is_set)
+        self.assertTrue((paths.AUDIO_CACHE_DIR / 'used.wav').is_file())
+        self.assertTrue((paths.AUDIO_CACHE_DIR / 'orphan.wav').is_file())
+
+    def test_close_interrupts_cleanup_without_showing_completion(self):
+        dialog = self.dialog()
+        dialog.show()
+        entered = threading.Event()
+
+        def cleanup(_keys, *, should_cancel):
+            entered.set()
+            deadline = time.monotonic() + 3
+            while not should_cancel() and time.monotonic() < deadline:
+                time.sleep(.005)
+            if not should_cancel():
+                raise TimeoutError('清理没有响应关闭请求')
+            raise InterruptedError
+
+        with patch.object(audio_cache, 'clear_orphans', side_effect=cleanup), \
+             patch.object(dialog, '_show_success') as success, \
+             patch.object(dialog, '_show_error') as error:
+            dialog.clean_orphan_audio()
+            self.assertTrue(entered.wait(1))
+            finished = QSignalSpy(dialog.finished)
+            dialog.close()
+            self.wait_for_history(dialog)
+            self.assertEqual(finished.count(), 1)
+            self.assertFalse(dialog.isVisible())
+            success.assert_not_called()
+            error.assert_not_called()
 

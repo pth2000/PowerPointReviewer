@@ -63,7 +63,7 @@ class Page(QWidget):
         self.page_turn_card = self.CardWidget_5
         self.hotkey_card = self.CardWidget_4
         self.audio_review_card = self.CardWidget_5
-        self.ai_rewrite_card = self.CardWidget_4
+        self.ai_studio_card = self.CardWidget_4
         self.script_export_card = self.CardWidget_5
         self.audio_export_card = self.CardWidget_4
         self.video_export_card = self.CardWidget_4
@@ -389,7 +389,7 @@ class OnboardingTests(QtTestCase):
                    settings.auto_generate_audio_switch.parentWidget(), settings.script_comments_switch.parentWidget(),
                    settings.dynamic_option_widgets['sentence_mode'].parentWidget(),
                    settings.page_turn_card, settings.hotkey_card, tools.audio_review_card,
-                   tools.ai_rewrite_card, tools.script_export_card, tools.audio_export_card,
+                   tools.ai_studio_card, tools.script_export_card, tools.audio_export_card,
                    tools.video_export_card, tools.project_package_card)
         self.window.resize(760, 560)
         for index, step in enumerate(self.guide.ADVANCED_STEPS):

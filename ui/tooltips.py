@@ -24,6 +24,13 @@ class TextToolTipFilter(ToolTipFilter):
         return tooltip
 
 
+class TextItemViewToolTipDelegate(ItemViewToolTipDelegate):
+    def _createToolTip(self):
+        tooltip = super()._createToolTip()
+        _configure_text(tooltip, self.parent())
+        return tooltip
+
+
 @dataclass(frozen=True)
 class _Target:
     widget: QWidget

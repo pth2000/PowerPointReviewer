@@ -3,7 +3,7 @@
 import re
 from itertools import accumulate
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEasingCurve, QPointF, QRectF, QSize, Qt, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QAbstractButton, QHBoxLayout, QSizePolicy, QWidget
 from qfluentwidgets import (
@@ -225,6 +225,11 @@ class _PageDurations(QWidget):
         self._keyboard_index = None
         self._navigation_enabled = False
         self._page_menu = None
+        self._highlight_rect = QRectF()
+        self._page_transition = QVariantAnimation(self)
+        self._page_transition.setDuration(230)
+        self._page_transition.setEasingCurve(QEasingCurve.Type.OutQuint)
+        self._page_transition.valueChanged.connect(self._advance_transition)
         self.bar_tooltip = _RegionToolTipFilter(self)
         self.installEventFilter(self.bar_tooltip)
         self.setMouseTracking(True)
@@ -239,8 +244,29 @@ class _PageDurations(QWidget):
 
     def set_current_page(self, page):
         if page != self.current_page:
+            self._page_transition.stop()
             self.current_page = page
+            target = self._current_bar()
+            if (self.isVisible() and not self._highlight_rect.isEmpty()
+                    and not target.isEmpty() and target != self._highlight_rect):
+                self._page_transition.setStartValue(QRectF(self._highlight_rect))
+                self._page_transition.setEndValue(target)
+                self._page_transition.start()
+            else:
+                self._settle_transition()
             self.update()
+
+    def _advance_transition(self, rect):
+        self._highlight_rect = QRectF(rect)
+        self.update()
+
+    def _current_bar(self):
+        return next((QRectF(rect) for rect, group in self._bins
+                     if any(row.page == self.current_page for row in group)), QRectF())
+
+    def _settle_transition(self):
+        self._page_transition.stop()
+        self._highlight_rect = self._current_bar()
 
     def _layout_bins(self):
         self.bar_tooltip.set_region()
@@ -250,12 +276,14 @@ class _PageDurations(QWidget):
         self._keyboard_index = None
         width = self.width() - 44
         if not self.pages or width <= 0 or any(page.duration is None for page in self.pages):
+            self._settle_transition()
             self._refresh_interaction()
             return
         x = 22.0
         for group, size in _page_groups(self.pages, width):
             self._bins.append((QRectF(x, 55, size, 22), group))
             x += size + 3
+        self._settle_transition()
         self._refresh_interaction()
 
     def set_navigation_enabled(self, enabled):
@@ -340,21 +368,16 @@ class _PageDurations(QWidget):
         if isDarkTheme():
             accent = QColor.fromRgbF(*(channel * 0.7 + 0.3 for channel in
                                        (accent.redF(), accent.greenF(), accent.blueF())))
-        active = None
+        active = self._highlight_rect.center().x() if not self._highlight_rect.isEmpty() else None
         pending = self.pages[self._keyboard_index].page if self._keyboard_index is not None else None
         pending_center = None
         painter.setPen(Qt.PenStyle.NoPen)
         for index, (rect, group) in enumerate(self._bins):
             selected = any(page.page == self.current_page for page in group)
-            if selected:
-                halo = QColor(accent)
-                halo.setAlpha(20 if isDarkTheme() else 15)
-                painter.setBrush(halo)
-                painter.drawRoundedRect(rect.adjusted(-3, -6, 3, 6), 5, 5)
             fill = QColor('#454545' if isDarkTheme() else '#e5e5e5')
             if self._navigation_enabled and self._hovered == index:
                 fill = QColor('#626262' if isDarkTheme() else '#cdcdcd')
-            color = QColor(accent if selected else fill)
+            color = QColor(fill)
             if pending is not None and any(row.page == pending for row in group):
                 pending_center = rect.center().x()
                 if not selected:
@@ -364,8 +387,15 @@ class _PageDurations(QWidget):
                 color = color.darker(112)
             painter.setBrush(color)
             painter.drawRoundedRect(rect, 2.5, 2.5)
-            if selected:
-                active = rect.center().x()
+        if not self._highlight_rect.isEmpty():
+            halo = QColor(accent)
+            halo.setAlpha(20 if isDarkTheme() else 15)
+            painter.setBrush(halo)
+            painter.drawRoundedRect(self._highlight_rect.adjusted(-3, -6, 3, 6), 5, 5)
+            pressed = (self._pressed is not None and self._pressed == self._hovered
+                       and any(row.page == self.current_page for row in self._bins[self._pressed][1]))
+            painter.setBrush(accent.darker(112) if pressed else accent)
+            painter.drawRoundedRect(self._highlight_rect, 2.5, 2.5)
         marker = pending_center if pending_center is not None else active
         if marker is not None:
             painter.setBrush(accent)
@@ -467,6 +497,7 @@ class _PageDurations(QWidget):
         super().leaveEvent(event)
 
     def hideEvent(self, event):
+        self._settle_transition()
         self.bar_tooltip.set_region()
         if self._page_menu is not None:
             self._page_menu.close()

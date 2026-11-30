@@ -11,7 +11,9 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QTimer
 
 from app import hotkeys
-from app.ai import rewrite
+from app.ai_studio import lexicon as ai_studio_lexicon
+from app.ai_studio import profiles as ai_studio_profiles
+from app.ai_studio import prompts as ai_studio_prompts
 from app.audio.countdown import MAX_COUNTDOWN_SECONDS, MIN_COUNTDOWN_SECONDS
 from app.logging_setup import get_logger
 from ui import theme
@@ -58,14 +60,12 @@ class AppSettings:
         'video_recording': {},
         'video_recording_by_mode': {},
         'video_export_mode': 'native',
-        # AI 改写（OpenAI 兼容接口）
-        'llm_base_url': 'https://api.openai.com/v1',
-        'llm_api_key': '',
-        'llm_model': 'gpt-4o-mini',
-        'llm_timeout': 120,
-        'llm_style': rewrite.DEFAULT_STYLE_NAME,
-        'llm_styles': rewrite.default_styles(),
-        'llm_templates': rewrite.default_templates(),
+        # AI 讲稿审校工作台
+        'ai_studio_scenario': 'pronunciation',
+        'ai_studio_lexicons': [],
+        'ai_studio_scenarios': [],
+        'ai_studio_profiles': [],
+        'ai_studio_active_profile': '',
     }
 
     def __init__(self):
@@ -80,6 +80,12 @@ class AppSettings:
         if key in self.DEFAULTS:
             if key == 'countdown_seconds':
                 value = min(MAX_COUNTDOWN_SECONDS, max(MIN_COUNTDOWN_SECONDS, int(value)))
+            elif key == 'ai_studio_lexicons':
+                value = ai_studio_lexicon.normalize_libraries(value)
+            elif key == 'ai_studio_scenarios':
+                value = ai_studio_prompts.normalize_custom_scenarios(value)
+            elif key == 'ai_studio_profiles':
+                value = ai_studio_profiles.normalize_profiles(value)
             self._values[key] = value
 
     def update(self, mapping):
@@ -118,11 +124,6 @@ class AppSettings:
                 print(f'[配置] 忽略无法解析的字段 {key}={value!r}')
                 continue
             self.set(key, value)
-
-        styles, selected, templates = rewrite.migrate_presets(
-            self.get('llm_styles'), self.get('llm_style'), self.get('llm_templates')
-        )
-        self._values.update(llm_styles=styles, llm_style=selected, llm_templates=templates)
 
 
 class ConfigStore(QObject):

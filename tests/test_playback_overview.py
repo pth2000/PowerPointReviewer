@@ -2,7 +2,7 @@
 
 from unittest.mock import patch
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QAbstractAnimation, QPoint, Qt
 from PySide6.QtTest import QSignalSpy, QTest
 from qt_test_case import QtTestCase
 from test_sync_playback import SyncPlaybackFixture
@@ -41,6 +41,73 @@ class PlaybackOverviewTests(QtTestCase):
         self.assertAlmostEqual(self.widget.remaining, 60)
         self.widget.set_position(3, 60000)
         self.assertEqual(self.widget.remaining, 0)
+
+    def test_page_transition_changes_rendering_without_delaying_position(self):
+        self.load()
+        self.widget.set_position(0)
+        chart = self.widget.chart
+        before = chart.grab().toImage()
+        start = chart._highlight_rect
+        self.widget.set_position(3)
+        self.assertEqual(self.widget.current_page, 7)
+        self.assertEqual(chart.current_page, 7)
+        self.assertEqual(chart._page_transition.state(), QAbstractAnimation.State.Running)
+        chart._page_transition.setCurrentTime(60)
+        middle = chart.grab().toImage()
+        self.assertNotEqual(middle, before)
+        target = chart._current_bar()
+        self.assertGreater(chart._highlight_rect.left(), start.left())
+        self.assertLess(chart._highlight_rect.left(), target.left())
+        progress = (chart._highlight_rect.left() - start.left()) / (target.left() - start.left())
+        self.assertGreater(progress, 60 / chart._page_transition.duration())
+        self.assertGreater(chart._highlight_rect.width(), start.width())
+        self.assertLess(chart._highlight_rect.width(), target.width())
+        self.widget.set_position(3, 1000)
+        self.assertEqual(chart._page_transition.currentTime(), 60)
+        chart._page_transition.setCurrentTime(chart._page_transition.duration())
+        self.assertEqual(chart._highlight_rect, target)
+        finished = chart.grab().toImage()
+        self.assertNotEqual(finished, middle)
+        self.assertEqual(middle.copy(0, 0, middle.width(), 44),
+                         finished.copy(0, 0, finished.width(), 44))
+        self.assertNotEqual(middle.copy(0, 86, middle.width(), middle.height() - 86),
+                            finished.copy(0, 86, finished.width(), finished.height() - 86))
+
+    def test_rapid_page_changes_continue_from_visible_state(self):
+        self.load()
+        self.widget.set_position(0)
+        self.widget.set_position(3)
+        chart = self.widget.chart
+        chart._page_transition.setCurrentTime(60)
+        visible = chart._highlight_rect
+        self.widget.set_position(2)
+        self.assertEqual(chart.current_page, 3)
+        self.assertEqual(chart._highlight_rect, visible)
+        self.assertEqual(chart._page_transition.currentTime(), 0)
+        chart._page_transition.setCurrentTime(chart._page_transition.duration())
+        self.assertEqual(chart._highlight_rect, chart._current_bar())
+
+    def test_hiding_resizing_or_replacing_data_settles_transition(self):
+        self.load()
+        self.widget.set_position(0)
+        self.widget.set_position(3)
+        chart = self.widget.chart
+        self.widget.hide()
+        self.assertEqual(chart._highlight_rect, chart._current_bar())
+        self.assertEqual(chart._page_transition.state(), QAbstractAnimation.State.Stopped)
+        self.widget.set_position(0)
+        self.assertEqual(chart._highlight_rect, chart._current_bar())
+        self.widget.show()
+        self.qt.processEvents()
+        self.widget.set_position(3)
+        self.widget.resize(920, 132)
+        self.qt.processEvents()
+        self.assertEqual(chart._highlight_rect, chart._current_bar())
+        self.assertEqual(chart._page_transition.state(), QAbstractAnimation.State.Stopped)
+        self.widget.set_position(0)
+        self.widget.set_statistics(build_statistics({}, []))
+        self.assertTrue(chart._highlight_rect.isEmpty())
+        self.assertEqual(chart._page_transition.state(), QAbstractAnimation.State.Stopped)
 
     def test_before_generation_retains_word_counts_without_making_up_durations(self):
         self.load(durations=False)

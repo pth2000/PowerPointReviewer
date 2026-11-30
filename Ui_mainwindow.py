@@ -227,7 +227,7 @@ class Ui_mainwindow(object):
         self.editMarkPushButton.setText(QCoreApplication.translate("mainwindow", u"\u7f16\u8f91\u5206\u9694\u7b26", None))
         self.notesPathShowLabel.setText(QCoreApplication.translate("mainwindow", u"\u6587\u4ef6\u8def\u5f84", None))
         self.notesPathLabel.setText(QCoreApplication.translate("mainwindow", u"\u6682\u65e0", None))
-        self.getFileButton.setProperty(u"text_", QCoreApplication.translate("mainwindow", u"\u5bfc\u5165 PowerPoint", None))
+        self.getFileButton.setProperty(u"text_", QCoreApplication.translate("mainwindow", u"\u5bfc\u5165\u6f14\u793a\u6587\u7a3f", None))
         self.SubtitleLabel_2.setText(QCoreApplication.translate("mainwindow", u"\u64ad\u653e\u63a7\u5236", None))
     # retranslateUi
 

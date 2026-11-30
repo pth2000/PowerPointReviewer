@@ -57,7 +57,7 @@ ENGINE_DEFS = [
             },
             {
                 'key': 'volume', 'label': '音量增益', 'description': '在原音量的基础上调整音量',
-                'help': '取值 0–1，1 为原音量，0.5 约为原音量的一半。',
+                'help': '取值 0–1，1 为原音量，数值越小，音量越低。',
                 'type': 'float', 'min': 0.0, 'max': 1.0, 'step': 0.01, 'default': 1.0
             },
             {
@@ -248,7 +248,7 @@ ENGINE_DEFS = [
             {
                 'key': 'seed', 'label': '随机种子',
                 'description': '让相同讲稿重复生成时更接近同一效果',
-                'help': '默认 42，用于重复生成同一段讲稿时复现效果。设为 -1 可在每次生成时尝试不同的表达。',
+                'help': '控制重新合成时的随机变化。默认 42，固定种子有助于减少同一讲稿的声音差异。设为 -1 时随机选择。',
                 'type': 'int', 'min': -1, 'max': 2147483647, 'step': 1, 'default': 42
             },
             {
@@ -281,7 +281,7 @@ for engine in ENGINE_DEFS:
         engine['options'].append({
             'key': key, 'label': label,
             'description': f'保证每段音频{position}至少保留这段停顿',
-            'help': '取值 0–3000 毫秒，默认 0。设定每段配音开头或结尾的最短停顿，停顿不足时自动补足。' + format_help,
+            'help': '取值 0–3000 毫秒，默认 0，表示不补充留白。设定最短停顿后，不足时自动补足，已有更长停顿时保留原样。' + format_help,
             'type': 'int', 'min': 0, 'max': 3000, 'step': 50, 'default': 0,
         })
 

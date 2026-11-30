@@ -17,10 +17,16 @@ from app.logging_setup import get_logger
 AUDIO_SUFFIXES = ('.wav', '.mp3')
 
 
-def expand_sentence_keys(keys):
+def _check_interruption(should_cancel):
+    if should_cancel is not None and should_cancel():
+        raise InterruptedError('音频缓存清理已取消')
+
+
+def expand_sentence_keys(keys, *, should_cancel=None):
     """合并音频仍被引用时，同时保留其中各句的原始合成缓存。"""
     result = {str(key) for key in keys}
     for key in tuple(result):
+        _check_interruption(should_cancel)
         if not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', key):
             continue
         data = read_captions(paths.AUDIO_CACHE_DIR / f'{key}.wav')
@@ -50,7 +56,7 @@ def iter_cache_files():
             yield path
 
 
-def keys_of_record(record_path) -> set[str]:
+def keys_of_record(record_path, *, should_cancel=None) -> set[str]:
     """读取一条历史记录引用的全部非空缓存键；坏记录按空集合处理。"""
     keys: set[str] = set()
     try:
@@ -63,12 +69,13 @@ def keys_of_record(record_path) -> set[str]:
         return keys
 
     for item in record.get('items', []) or []:
+        _check_interruption(should_cancel)
         if isinstance(item, dict):
             keys.update(str(value['key']) for value in references(item))
-    return expand_sentence_keys(keys)
+    return expand_sentence_keys(keys, should_cancel=should_cancel)
 
 
-def referenced_keys(exclude=None) -> set[str]:
+def referenced_keys(exclude=None, *, should_cancel=None) -> set[str]:
     """汇总全部历史记录引用的缓存键，可排除一条指定记录。"""
     keys: set[str] = set()
     session_dir = paths.SESSION_DIR
@@ -77,9 +84,10 @@ def referenced_keys(exclude=None) -> set[str]:
 
     skip = Path(exclude).resolve() if exclude else None
     for record_path in session_dir.glob('*.json'):
+        _check_interruption(should_cancel)
         if skip is not None and record_path.resolve() == skip:
             continue
-        keys |= keys_of_record(record_path)
+        keys |= keys_of_record(record_path, should_cancel=should_cancel)
     return keys
 
 
@@ -123,11 +131,12 @@ def measure_keys(keys) -> tuple[int, int]:
     return count, total
 
 
-def _remove(paths_to_remove) -> tuple[int, int]:
+def _remove(paths_to_remove, *, should_cancel=None) -> tuple[int, int]:
     """尽力删除给定文件，并返回成功删除数和释放字节数。"""
     removed = 0
     freed = 0
     for path in paths_to_remove:
+        _check_interruption(should_cancel)
         try:
             size = path.stat().st_size
             path.unlink()
@@ -139,14 +148,19 @@ def _remove(paths_to_remove) -> tuple[int, int]:
     return removed, freed
 
 
-def clear_orphans(protected_keys=()) -> tuple[int, int]:
+def clear_orphans(protected_keys=(), *, should_cancel=None) -> tuple[int, int]:
     """删除未被任何历史记录引用的缓存文件。
 
     被引用的音频必须保留，否则相应历史记录将无法恢复播放。
     """
-    keys = referenced_keys() | expand_sentence_keys(protected_keys)
-    orphans = [path for path in iter_cache_files() if path.stem not in keys]
-    return _remove(orphans)
+    keys = (referenced_keys(should_cancel=should_cancel)
+            | expand_sentence_keys(protected_keys, should_cancel=should_cancel))
+    orphans = []
+    for path in iter_cache_files():
+        _check_interruption(should_cancel)
+        if path.stem not in keys:
+            orphans.append(path)
+    return _remove(orphans, should_cancel=should_cancel)
 
 
 def remove_keys(keys) -> tuple[int, int]:

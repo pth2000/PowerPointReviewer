@@ -55,7 +55,8 @@ class Window(FluentWindow):
         # 设置页通过回调和信号表达意图，避免直接依赖主页实例。
         self.setting_interface.can_regenerate_check = (
             lambda: self.ppt_r.project.audio_loaded and not self.ppt_r.is_busy())
-        self.setting_interface.regenerate_requested.connect(self.ppt_r.regenerate)
+        self.setting_interface.regenerate_requested.connect(self._regenerate_from_settings)
+        self.setting_interface.update_download_started.connect(self._show_update_progress)
         self.setting_interface.resume_session_changed.connect(self.ppt_r.on_resume_preference_changed)
 
         self.context.hotkeys.triggered.connect(self.ppt_r.handle_hotkey)
@@ -77,6 +78,16 @@ class Window(FluentWindow):
             QTimer.singleShot(300, self.show_updated_tip)
         QTimer.singleShot(750, self, self._show_startup_guidance)
         QTimer.singleShot(4000, self.setting_interface, self.setting_interface.check_updates_automatically)
+
+    def _regenerate_from_settings(self):
+        if self.ppt_r.regenerate():
+            self.switchTo(self.ppt_r)
+
+    def _show_update_progress(self):
+        settings = self.setting_interface
+        self.switchTo(settings)
+        QTimer.singleShot(0, settings, lambda: settings.bgScrollArea.ensureWidgetVisible(
+            settings.importCardWidget_2, 0, 24))
 
     def _set_home_minimum_height(self, height):
         margins = self.widgetLayout.contentsMargins()

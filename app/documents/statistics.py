@@ -39,6 +39,7 @@ class PageStatistics:
     segments: int
     duration: float | None
     sentences: int | None = None
+    text: str = ''
 
 
 @dataclass(frozen=True)
@@ -86,7 +87,8 @@ def build_statistics(notes, segments, durations=None, mark='●', *, sentence_co
             timed.append(SegmentStatistics(page, counts[page], duration))
     pages = tuple(PageStatistics(page, count_characters(notes[page], mark), counts[page],
                                  totals[page] if ready else None,
-                                 sentence_totals[page] if sentence_ready else None)
+                                 sentence_totals[page] if sentence_ready else None,
+                                 str(notes[page]))
                   for page in sorted(notes))
     return ScriptStatistics(pages, sum(row.characters for row in pages), len(segments),
                             sum(durations) if ready else None,

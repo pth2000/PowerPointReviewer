@@ -17,6 +17,7 @@ from app.audio import cache as audio_cache
 from app.audio.captions import SENTENCE_MODE, read_captions, split_sentences, write_captions
 from app.audio.sentence_cache import cache_key, get_or_generate
 from tasks.audio_generation_task import AudioGenerationTask
+from tasks.preview_task import PreviewTask
 from tts_engine import TTSEngine
 
 
@@ -59,6 +60,19 @@ class SentenceCacheTests(unittest.TestCase):
         target = self.root / 'merged.wav'
         self.engine.save_file(text, str(target), **kwargs)
         return target
+
+    def test_sentence_preview_populates_cache_used_by_final_generation(self):
+        target = self.root / 'preview.wav'
+        preview = PreviewTask(self.engine, 'C P U 正常。', str(target), cached=True)
+        preview.run()
+        self.assertTrue(target.is_file())
+        self.assertEqual(self.calls, ['C P U 正常。'])
+        task = AudioGenerationTask(self.engine)
+        task.audio_cache_path = self.cache
+        task.output_path = self.root
+        task.configure([{'page': 1, 'text': 'C P U 正常。'}])
+        task.save_wav()
+        self.assertEqual(self.calls, ['C P U 正常。'])
 
     def test_changing_one_sentence_only_synthesizes_that_sentence(self):
         self.generate()

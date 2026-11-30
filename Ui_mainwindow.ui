@@ -329,7 +329,7 @@ font-size: 10pt;</string>
                 </size>
                </property>
                <property name="text_" stdset="0">
-                <string>导入 PowerPoint</string>
+                <string>导入演示文稿</string>
                </property>
               </widget>
              </item>

@@ -215,6 +215,8 @@ class PPTReviewer(QWidget, Ui_mainwindow):
         self.IndeterminateProgressBar.setVisible(False)
 
         icons.apply(self.getFileButton, ':/image/image/ppt.svg')
+        # 主按钮填满分配的空间，避免较窄字体在下拉按钮前留下空隙。
+        self.getFileButton.hBoxLayout.setAlignment(self.getFileButton.button, Qt.AlignmentFlag(0))
         self.getFileButton.setToolTip('也可将 PPTX、Word、JSON 讲稿或工程包拖入窗口')
         self.file_button_menu = IconMenu(parent=self)
         self.file_button_menu.addAction(icons.apply(
@@ -363,7 +365,7 @@ class PPTReviewer(QWidget, Ui_mainwindow):
         }.get(mode, '朗读时同步控制 PPT 放映。放映联动可在设置中调整。')
         reason = ('请先停止播放，再修改此设置。' if locked else
                   self.sync_playback_unavailable_reason() if not control.isEnabled() else '')
-        self.playCardWidget_3.set_sync_hint(hint + ('\n' + reason if reason else ''))
+        self.playCardWidget_3.set_sync_hint(reason if locked else hint + ('\n' + reason if reason else ''))
 
     def playback_preferences_locked(self):
         return (self._playing_sequence or self.playback_show.preparing

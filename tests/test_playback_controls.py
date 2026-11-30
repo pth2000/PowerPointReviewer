@@ -332,6 +332,9 @@ class CountdownPlaybackTests(SyncPlaybackFixture):
             with self.subTest(stage=stage):
                 self.assertTrue(self.page.can_sync_playback())
                 self.assertTrue(self.page.sync_playback_enabled())
+                for surface in (controls.countdown_button, controls.countdown_label, controls.sync_group,
+                                controls.sync_label, controls.sync_switch, controls.sync_switch.indicator):
+                    self.assertEqual(surface.toolTip(), '请先停止播放，再修改此设置。')
                 for control in (controls.countdown_button, controls.countdown_label,
                                 controls.countdown_seconds, controls.sync_switch, controls.sync_label,
                                 self.settings.countdown_switch, self.settings.countdown_seconds_spin,
@@ -351,6 +354,8 @@ class CountdownPlaybackTests(SyncPlaybackFixture):
                         self.settings.countdown_switch, self.settings.countdown_seconds_spin,
                         self.settings.sync_playback_switch):
             self.assertTrue(control.isEnabled())
+        self.assertIn('开始朗读前显示倒计时', controls.countdown_button.toolTip())
+        self.assertIn('同步控制 PPT 放映', controls.sync_switch.toolTip())
         self.ctx.config.save_later.assert_not_called()
 
     def test_preparation_locks_preferences_and_cancellation_restores_them(self):

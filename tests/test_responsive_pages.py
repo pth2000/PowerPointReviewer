@@ -11,6 +11,7 @@ from qfluentwidgets import CaptionLabel, FluentIcon, FluentWindow, PushButton, S
 from test_sync_playback import SyncPlaybackFixture
 
 from app.window import Window
+from ui import theme
 from ui.pages.tools_page import ToolsInterface
 
 
@@ -19,6 +20,34 @@ class ResponsivePageTests(SyncPlaybackFixture):
         page.resize(width, height)
         page.show()
         QTest.qWait(20)
+
+    def test_import_button_keeps_fixed_width_and_joined_parts_after_font_changes(self):
+        font_paths = [Path('C:/Windows/Fonts') / filename
+                      for filename in ('msyh.ttc', 'simsun.ttc', 'simkai.ttf')]
+        font_paths.extend((Path.home() / 'AppData/Local/Microsoft/Windows/Fonts').glob('Smiley*.ttf'))
+        for path in font_paths:
+            if path.is_file():
+                font_id = QFontDatabase.addApplicationFont(str(path))
+                self.addCleanup(QFontDatabase.removeApplicationFont, font_id)
+        families = [name for name in ('Microsoft YaHei', 'SimSun', 'KaiTi', 'Smiley Sans')
+                    if name in QFontDatabase.families()]
+        if not families:
+            self.skipTest('需要中文字体验证导入按钮的文字布局')
+        self.addCleanup(theme.apply_font, '')
+        for family in (*families, ''):
+            with self.subTest(font=family):
+                theme.apply_font(family)
+                self.settle(self.page, 740, 710)
+                button = self.page.getFileButton
+                self.assertEqual(button.text(), '导入演示文稿')
+                self.assertEqual(button.width(), 180)
+                self.assertGreaterEqual(button.width(), button.sizeHint().width())
+                self.assertGreaterEqual(button.button.width(), button.button.sizeHint().width())
+                self.assertTrue(button.rect().contains(button.button.geometry()))
+                self.assertTrue(button.rect().contains(button.dropButton.geometry()))
+                self.assertEqual(button.button.geometry().right() + 1, button.dropButton.x())
+                self.assertEqual(button.button.height(), button.dropButton.height())
+                self.assertEqual(self.page.bgScrollArea.horizontalScrollBar().maximum(), 0)
 
     def test_tools_descriptions_fit_on_one_line_at_default_window_width(self):
         font_file = Path('C:/Windows/Fonts/msyh.ttc')

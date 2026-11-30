@@ -93,6 +93,7 @@ class SettingInterface(QWidget, Ui_settingInterface):
 
     # 设置页只发出重新生成意图，主窗口负责将其转接给主页。
     regenerate_requested = Signal()
+    update_download_started = Signal()
     hotkeys_changed = Signal()
     page_turn_mode_changed = Signal()
     sync_playback_changed = Signal(bool)
@@ -696,8 +697,8 @@ class SettingInterface(QWidget, Ui_settingInterface):
         card = self._make_appearance_card(
             '演示软件', '选择放映时优先使用的软件',
             icon=icons.FluentSystemIcon.SLIDES,
-            help_text='优先连接已打开的对应文稿或放映。自动选择时优先使用已运行的软件。'
-                      '首选软件不可用时尝试另一款软件。“动画导出”目前需要 Microsoft PowerPoint。')
+            help_text='自动选择时优先使用已运行的软件。指定首选软件后，优先使用该软件打开或连接当前 PPT。'
+                      '首选软件不可用时尝试另一款。')
         self.presentation_preference_combo = ComboBox(card)
         self.presentation_preference_combo.setFixedSize(QSize(self.CONTROL_WIDTH, 33))
         for value, label in PREFERENCES:
@@ -941,7 +942,9 @@ class SettingInterface(QWidget, Ui_settingInterface):
          '播放中翻页，从新页第一段开始朗读。停止时翻页，将讲稿定位到该页。'),
         ('slideshow_sync_navigation', '讲稿定位时同步放映',
          '开始播放、跳转或重置讲稿时，同步调整放映位置',
-         '也适用于上一段、下一段和重播。关闭后可单独定位讲稿，连续朗读时仍按讲稿推进放映。'),
+         '开始播放或播放中切换片段、重播时，将放映定位到对应页和动画位置。'
+         '停止时跳转讲稿仅调整朗读位置，重置讲稿则同步回到起始页。'
+         '关闭后，连续朗读仍按讲稿推进放映。'),
         ('slideshow_stop_on_exit', '退出放映时停止朗读',
          '关闭 PPT 放映后，同时停止配音',
          '关闭此项后，退出放映将继续播放剩余配音。'),
@@ -959,8 +962,6 @@ class SettingInterface(QWidget, Ui_settingInterface):
         self.slideshow_display_combo.addItem('全屏放映', userData=False)
         self.slideshow_display_combo.addItem('窗口放映', userData=True)
         self.slideshow_display_combo.setCurrentIndex(int(bool(self.ctx.app_settings.get('slideshow_windowed'))))
-        self.slideshow_display_combo.setToolTip('选择自动开始 PowerPoint 放映时的显示方式。\n'
-                                               '已开始的放映沿用当前方式。需要在其他窗口中操作时，可选择窗口放映。')
         self.slideshow_display_combo.currentIndexChanged.connect(self.on_slideshow_display_changed)
         item.layout().addWidget(self.slideshow_display_combo)
         for key, title, caption, help_text in self.SLIDESHOW_PREFERENCES:
@@ -1102,8 +1103,7 @@ class SettingInterface(QWidget, Ui_settingInterface):
         'foreground': '翻页键发送到当前处于前台的窗口，放映时需保持放映窗口在前台。',
         'com': '控制对应的 PowerPoint 或 WPS 放映，切换到其他程序后仍可同步翻页。'
                '可在下方分别设置自动开始放映、翻页跟随、位置同步和退出时停止朗读。',
-        'window': '向选定窗口发送滚轮翻页，切换到其他程序后仍然有效。'
-                  '放映开始后，点击“选择窗口”指定放映窗口。',
+        'window': '向选定窗口发送滚轮翻页。请先开始放映，再点击“选择窗口”指定目标。',
     }
 
     def refresh_page_turn_status(self, probe: bool = True):
@@ -1151,7 +1151,7 @@ class SettingInterface(QWidget, Ui_settingInterface):
         card = self._make_appearance_card(
             '快捷键', '在其他程序处于前台时控制朗读',
             icon=icons.FluentSystemIcon.KEYBOARD,
-            help_text='讲稿合成完成后生效。可设置播放、停止、上一段、下一段与重播当前段的组合键。')
+            help_text='配音就绪后，可通过组合键播放、停止、切换前后片段或重播当前片段。')
         self.hotkey_card = card
         self.hotkey_button = PushButton('配置', card)
         self._size_action_button(self.hotkey_button)
@@ -1815,6 +1815,7 @@ class SettingInterface(QWidget, Ui_settingInterface):
         task.finished.connect(lambda: self._release_update_task(task))
         self.set_update_button('正在下载…', False)
         self.update_thread.start()
+        self.update_download_started.emit()
 
     def on_update_downloaded(self, info, error: str):
         """下载完成后交由 Velopack 在退出时安装，并关闭主窗口。"""

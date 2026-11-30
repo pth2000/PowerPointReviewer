@@ -15,6 +15,7 @@ from qfluentwidgets import (
 from qfluentwidgets.components.widgets.table_view import TableItemDelegate
 
 from app.documents.statistics import format_duration
+from ui import theme
 from ui.icons import SystemIcon
 
 SEGMENT_ROLE = int(Qt.ItemDataRole.UserRole) + 1
@@ -176,11 +177,29 @@ class SegmentDelegate(TableItemDelegate):
                 heading += ' · ' + str(self.parent().property('playingText') or '')
                 painter.setPen(accent.lighter(130) if dark else accent)
             heading = metrics.elidedText(heading, Qt.TextElideMode.ElideRight, heading_width)
-            painter.drawText(QRectF(rect.x(), rect.y(), heading_width, 18),
+            heading_rect = QRectF(rect.x(), rect.y(), heading_width, 18)
+            painter.drawText(heading_rect,
                              Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                              heading)
             if status:
-                badge = QRectF(rect.x() + metrics.horizontalAdvance(heading) + 8, rect.y() - 1, badge_width, 20)
+                heading_tbr = metrics.tightBoundingRect(heading)
+                heading_base = (
+                    heading_rect.top()
+                    + (heading_rect.height() - metrics.height()) / 2.0
+                    + metrics.ascent()
+                )
+                heading_mid = (
+                    heading_base + heading_tbr.center().y()
+                    if not heading_tbr.isEmpty()
+                    else heading_rect.center().y()
+                )
+                badge_h = 19.0
+                badge = QRectF(
+                    rect.x() + metrics.horizontalAdvance(heading) + 8,
+                    heading_mid - badge_h / 2.0,
+                    badge_width,
+                    badge_h,
+                )
                 color = QColor('#54bf8b' if dark else '#26724b') if status == '已调整' else accent
                 fill = QColor(color)
                 fill.setAlpha(28 if dark else 17)
@@ -188,7 +207,7 @@ class SegmentDelegate(TableItemDelegate):
                 painter.setBrush(fill)
                 painter.drawRoundedRect(badge, 4, 4)
                 painter.setPen(color.lighter(125) if dark and status != '已调整' else color)
-                painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, status)
+                theme.draw_centered_text(painter, badge, status)
             painter.setPen(QColor('#b9b9b9' if dark else '#626262'))
             painter.drawText(QRectF(rect.right() - duration_width, rect.y(), duration_width, 18),
                              Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,

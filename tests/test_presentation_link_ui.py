@@ -285,7 +285,7 @@ class LinkInterfaceTests(QtTestCase):
         self.assertEqual(len(ppt_buttons), 3)
         for button in ppt_buttons:
             self.assertFalse(button.isEnabled(), button.text())
-        for name in ('Word', 'Markdown', 'JSON', 'SRT 字幕', '逐条音频', '合并音频', '导出工程包', '前往优化'):
+        for name in ('Word', 'Markdown', 'JSON', 'SRT 字幕', '逐条音频', '合并音频', '导出工程包', '打开工作台'):
             self.assertTrue(buttons[name].isEnabled(), name)
         with patch('app.presentation.slideshow.advance') as advance, \
              patch('app.presentation.window_target.send_scroll') as window_turn, \

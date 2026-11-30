@@ -5,37 +5,34 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import requests
+import httpx
 from PySide6.QtWidgets import QWidget
 from qt_test_case import QtTestCase
 
-from app.ai import client as llm_client
+from app.ai_studio import llm as studio_llm
+from app.ai_studio.transport import NetworkError
 from app.settings_store import AppSettings
 from engines.qwen_clone import AUDIO_TTS_MODELS
-from ui.dialogs.llm_config_dialog import LLMConfigMessageBox
+from ui.dialogs.ai_studio.dialog import AIStudioDialog
+from ui.dialogs.ai_studio.llm_dialog import StudioLLMConfigDialog
 from ui.dialogs.qwen_clone_voice_dialog import QwenCloneVoiceDialog
-from ui.dialogs.rewrite_dialog import RewriteDialog
 
 
 def make_response(status, body):
-    response = requests.Response()
-    response.status_code = status
-    response.encoding = 'utf-8'
-    response._content = body.encode('utf-8')
-    return response
+    return httpx.Response(status, content=body.encode('utf-8'))
 
 
 class AIResponseTests(unittest.TestCase):
     def call_chat(self):
-        return llm_client.chat(base_url='https://example.invalid/v1', api_key='',
+        return studio_llm.chat(base_url='https://example.invalid/v1', api_key='',
                                model='test', messages=[])
 
     def test_http_errors_keep_full_original_response(self):
         body = '{"error": "原始错误"}\n' + '长响应' * 300
         for status in (401, 403, 404, 429, 500):
             with self.subTest(status=status):
-                with patch('requests.post', return_value=make_response(status, body)):
-                    with self.assertRaises(llm_client.LLMError) as caught:
+                with patch('app.ai_studio.llm.post_stream', return_value=make_response(status, body)):
+                    with self.assertRaises(studio_llm.LLMError) as caught:
                         self.call_chat()
                 error = caught.exception
                 self.assertEqual(error.status_code, status)
@@ -45,17 +42,17 @@ class AIResponseTests(unittest.TestCase):
 
     def test_invalid_success_response_preserves_body_and_cause(self):
         body = '<html>这不是模型回复\n' + '服务错误' * 300 + '</html>'
-        with patch('requests.post', return_value=make_response(200, body)):
-            with self.assertRaises(llm_client.LLMError) as caught:
+        with patch('app.ai_studio.llm.post_stream', return_value=make_response(200, body)):
+            with self.assertRaises(studio_llm.LLMError) as caught:
                 self.call_chat()
         self.assertEqual(caught.exception.raw_response, body)
-        self.assertIn('OpenAI 兼容接口', caught.exception.user_message)
+        self.assertIn('OpenAI Chat Completions', caught.exception.user_message)
         self.assertIsInstance(caught.exception.__cause__, ValueError)
 
     def test_network_failure_keeps_original_error_without_response(self):
-        original = requests.ConnectionError('connection refused')
-        with patch('requests.post', side_effect=original):
-            with self.assertRaises(llm_client.LLMError) as caught:
+        original = NetworkError('无法连接 AI 服务。\n\n原始错误：connection refused')
+        with patch('app.ai_studio.llm.post_stream', side_effect=original):
+            with self.assertRaises(studio_llm.LLMError) as caught:
                 self.call_chat()
         self.assertIsNone(caught.exception.raw_response)
         self.assertIn('原始错误：connection refused', str(caught.exception))
@@ -63,17 +60,16 @@ class AIResponseTests(unittest.TestCase):
 
     def test_exception_keeps_response_even_when_response_is_false(self):
         response = make_response(503, 'service unavailable\nretry later')
-        self.assertFalse(response)
-        original = requests.HTTPError('failed', response=response)
-        with patch('requests.post', side_effect=original):
-            with self.assertRaises(llm_client.LLMError) as caught:
+        original = NetworkError('failed', response=response)
+        with patch('app.ai_studio.llm.post_stream', side_effect=original):
+            with self.assertRaises(studio_llm.LLMError) as caught:
                 self.call_chat()
         self.assertEqual(caught.exception.raw_response, response.text)
         self.assertEqual(caught.exception.status_code, 503)
 
     def test_normal_reply_remains_usable(self):
         response = make_response(200, '{"choices":[{"message":{"content":"  讲稿  "}}]}')
-        with patch('requests.post', return_value=response):
+        with patch('app.ai_studio.llm.post_stream', return_value=response):
             self.assertEqual(self.call_chat(), '讲稿')
 
 
@@ -115,21 +111,23 @@ class MessageInterfaceTests(QtTestCase):
         self.assertEqual(dialog.mime_combo.currentText(), 'M4A')
         self.assertEqual(dialog.mime_combo.currentData(), 'audio/mp4')
 
-    def test_rewrite_error_uses_scrollable_result_without_enabling_apply(self):
-        dialog = RewriteDialog({1: '原讲稿'}, '●', AppSettings())
+    def test_studio_page_error_offers_full_details_without_enabling_apply(self):
+        dialog = AIStudioDialog({1: '原讲稿'}, '●', AppSettings())
         self.addCleanup(dialog.deleteLater)
-        message = '请检查服务设置。\n\n原始响应（HTTP 500）：\n' + '原始信息\n' * 400
-        dialog.on_page_failed(1, message)
-        self.assertEqual(dialog.rewritten_edit.toPlainText(), message)
-        self.assertEqual(dialog.warning_label.text(), '提示：请检查服务设置。')
-        self.assertTrue(dialog.rewritten_edit.isReadOnly())
-        self.assertFalse(dialog.apply_button.isEnabled())
-        self.assertEqual(dialog.results[1]['text'], '')
+        short = '请检查服务设置。'
+        detail = short + '\n\n原始响应（HTTP 500）：\n' + '原始信息\n' * 400
+        dialog._on_page_failed(1, short, detail)
+        self.assertEqual(dialog.session.pages[1].run_status, 'error')
+        self.assertEqual(dialog.session.pages[1].error_message, short)
+        self.assertFalse(dialog.apply_btn.isEnabled())
+        with patch('ui.dialogs.ai_studio.dialog.show_error_details') as details:
+            dialog._show_page_error_detail(1)
+        details.assert_called_once_with(dialog, detail)
 
     def test_connection_notification_offers_full_details(self):
         parent = QWidget()
         self.addCleanup(parent.deleteLater)
-        dialog = LLMConfigMessageBox(AppSettings(), parent)
+        dialog = StudioLLMConfigDialog(AppSettings(), parent)
         self.addCleanup(dialog.deleteLater)
         message = '请检查服务设置。\n\n原始响应（HTTP 500）：\n原始内容'
         bar = QWidget(dialog)
@@ -138,9 +136,9 @@ class MessageInterfaceTests(QtTestCase):
             dialog.on_test_finish(False, message)
         info.assert_called_once_with('error', '连接失败', '请检查服务设置。')
         button = bar.addWidget.call_args.args[0]
-        with patch.object(dialog, '_show_error_details') as details:
+        with patch('ui.dialogs.ai_studio.llm_dialog.show_error_details') as details:
             button.click()
-        details.assert_called_once_with(message)
+        details.assert_called_once_with(dialog, message)
 
 
 if __name__ == '__main__':

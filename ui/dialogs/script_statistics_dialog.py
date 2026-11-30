@@ -18,6 +18,7 @@ from qfluentwidgets import (
 from app.documents.statistics import format_duration
 from ui import theme
 from ui.scrolling import configure_reading_scroll
+from ui.tooltips import TextItemViewToolTipDelegate
 
 
 class _OverviewCard(CardWidget):
@@ -106,6 +107,11 @@ class ScriptStatisticsDialog(MessageBoxBase):
         details.setSpacing(8)
         details.addWidget(StrongBodyLabel('逐页明细', self))
         self.table = TableWidget(self)
+        tooltip = self.table.itemDelegate().tooltipDelegate
+        self.table.removeEventFilter(tooltip)
+        self.table.viewport().removeEventFilter(tooltip)
+        tooltip.deleteLater()
+        self.table.itemDelegate().tooltipDelegate = TextItemViewToolTipDelegate(self.table)
         configure_reading_scroll(self.table)
         has_sentences = statistics.sentences is not None
         headers = ['页码', '字数', '段数'] + (['句数'] if has_sentences else []) + ['配音时长']
@@ -147,6 +153,7 @@ class ScriptStatisticsDialog(MessageBoxBase):
             values.append(format_duration(data.duration))
             for column, text in enumerate(values):
                 item = QTableWidgetItem(text)
+                item.setToolTip(data.text.strip())
                 align = Qt.AlignmentFlag.AlignLeft if column == 0 else Qt.AlignmentFlag.AlignRight
                 item.setTextAlignment(align | Qt.AlignmentFlag.AlignVCenter)
                 self.table.setItem(row, column, item)

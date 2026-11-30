@@ -31,11 +31,11 @@ class SettingsIsolationTests(unittest.TestCase):
 
         first.get('page_turn_window')['title'] = 'first instance only'
         first.get('hotkeys').clear()
-        first.get('llm_styles')[0]['name'] = 'first instance preset'
+        first.get('ai_studio_profiles').append({'id': 'first-only'})
 
         self.assertEqual(second.get('page_turn_window'), defaults['page_turn_window'])
         self.assertEqual(second.get('hotkeys'), defaults['hotkeys'])
-        self.assertEqual(second.get('llm_styles'), defaults['llm_styles'])
+        self.assertEqual(second.get('ai_studio_profiles'), defaults['ai_studio_profiles'])
         self.assertEqual(AppSettings.DEFAULTS, defaults)
 
 

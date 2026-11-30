@@ -1,6 +1,6 @@
 [project]
 name = "powerpoint-reviewer"
-version = "1.9.0"
+version = "1.10.0"
 description = "PowerPoint 讲稿朗读与审阅工具"
 requires-python = ">=3.14,<3.15"
 dependencies = [
@@ -13,6 +13,7 @@ dependencies = [
     # 新版 SAPI 驱动存在回归，保留已验证的实现。
     "pyttsx3==2.98",
     "requests>=2.34.2,<3",
+    "httpx>=0.28.1,<1",
     "mutagen>=1.48.1,<2",
     # 服务端鉴权需要 7.3.1 起提供的 v2 签名与日期解析。
     "edge-tts>=7.3.1,<8",
@@ -35,7 +36,6 @@ environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
 target-version = "py314"
 line-length = 100
 extend-exclude = [
-    ".codex",
     ".venv",
     ".venv-*",
     ".uv-cache",

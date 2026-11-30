@@ -5,22 +5,37 @@
 
 import ctypes
 import hashlib
+import importlib
 import json
+import math
 import sys
+import weakref
 from functools import cmp_to_key
 
-from PySide6.QtCore import QCollator, QEvent, QLocale, QObject, QPoint, QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetricsF, QImage, QPainter
-from PySide6.QtWidgets import QApplication, QHBoxLayout, QToolButton, QWidget
+from PySide6.QtCore import QCollator, QEvent, QLocale, QObject, QPoint, QPointF, QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetricsF, QImage, QPainter, QPalette
+from PySide6.QtWidgets import (
+    QAbstractButton,
+    QApplication,
+    QGraphicsDropShadowEffect,
+    QHBoxLayout,
+    QLabel,
+    QLayout,
+    QListWidgetItem,
+    QToolButton,
+    QWidget,
+)
 from qfluentwidgets import (
     ColorDialog,
     IconWidget,
+    InfoBadge,
     PrimaryDropDownPushButton,
     PrimaryDropDownToolButton,
     PrimaryPushButton,
     PrimarySplitPushButton,
     PrimarySplitToolButton,
     PrimaryToolButton,
+    RoundMenu,
     StrongBodyLabel,
     Theme,
     ToolTipFilter,
@@ -28,11 +43,11 @@ from qfluentwidgets import (
     isDarkTheme,
     setFontFamilies,
     setTheme,
-    setThemeColor,
 )
 from qfluentwidgets.common.config import qconfig
 from qfluentwidgets.common.icon import drawIcon
 from qfluentwidgets.common.style_sheet import ThemeColor, updateStyleSheet
+from shiboken6 import isValid
 
 from app import paths
 from ui import icons
@@ -57,6 +72,14 @@ _MODE_MAP = {'auto': Theme.AUTO, 'light': Theme.LIGHT, 'dark': Theme.DARK}
 
 # 所选字体缺字时按此顺序回退；该列表同时是 qfluentwidgets 的默认字体。
 FALLBACK_FONTS = ('Segoe UI', 'Microsoft YaHei', 'PingFang SC')
+
+# 关闭字体网格微调，避免不同屏幕缩放比例跨越 TrueType gasp 阈值时出现单字粗细跳变。
+FONT_HINTING = QFont.HintingPreference.PreferNoHinting
+
+# 启用等宽数字（tnum）：Windows 的 Segoe UI Semibold（600 / DemiBold）默认使用比例数字，
+# 其中数字“1”会从 7.0px 骤窄到 5.22px，而 Regular / Bold 均为等宽数字；开启 tnum 后
+# 选中加粗或切换字重时页码与计数宽度稳定，且不影响中文字形与英文字母。
+TABULAR_NUMBERS_TAG = QFont.Tag('tnum')
 
 DEFAULT_FONT_LABEL = '系统默认'
 
@@ -239,8 +262,18 @@ def apply_theme(mode: str, color: str):
     传入 ``save=False`` 可阻止 qfluentwidgets 另写一份配置，确保本应用配置是唯一数据源。
     """
     disable_dark_color_boost()
-    setTheme(_MODE_MAP.get(str(mode), Theme.AUTO), save=False)
-    setThemeColor(normalize_color(color), save=False)
+    align_fluent_shadows()
+    patch_fluent_menus()
+    patch_fluent_badges()
+    target_mode = _MODE_MAP.get(str(mode), Theme.AUTO)
+    target_color = QColor(normalize_color(color))
+    color_changed = qconfig.get(qconfig.themeColor) != target_color
+    # 先更新颜色，再一次性刷新样式，隐藏的控件在下次绘制时应用新主题。
+    qconfig.set(qconfig.themeColor, target_color, save=False)
+    if qconfig.get(qconfig.themeMode) != target_mode:
+        setTheme(target_mode, save=False, lazy=True)
+    elif color_changed:
+        updateStyleSheet(lazy=True)
     _apply_native_widget_style()
     _patch_widgets()
     icons.refresh_all()
@@ -255,7 +288,7 @@ def apply_font(value: str):
 
 
 def _apply_widget_fonts(families: list):
-    """把字体族写入应用默认字体和已创建的控件，各控件的字号与字重保持不变。
+    """把字体族和微调偏好写入应用默认字体和已创建的控件，各控件的字号与字重保持不变。
 
     qfluentwidgets 组件在构造时就固定了自己的字体，仅改配置只能影响此后新建的控件。
     """
@@ -265,29 +298,38 @@ def _apply_widget_fonts(families: list):
 
     font = app.font()
     font.setFamilies(families)
+    font.setHintingPreference(FONT_HINTING)
+    font.setFeature(TABULAR_NUMBERS_TAG, 1)
     app.setFont(font)
 
-    # 应用默认字体只覆盖未显式设置字体的控件，其余逐个改写字体族。
+    # 应用默认字体只覆盖未显式设置字体的控件，其余逐个改写字体族、微调偏好与等宽数字特性。
     for widget in app.allWidgets():
         widget_font = widget.font()
-        if widget_font.families() == families:
+        if (widget_font.families() == families
+                and widget_font.hintingPreference() == FONT_HINTING
+                and widget_font.featureValue(TABULAR_NUMBERS_TAG) == 1):
             continue
         widget_font.setFamilies(families)
+        widget_font.setHintingPreference(FONT_HINTING)
+        widget_font.setFeature(TABULAR_NUMBERS_TAG, 1)
         widget.setFont(widget_font)
 
 
 def _apply_native_widget_style():
     """让 qfluentwidgets 未覆盖的原生控件跟随主题。
 
-    原生 QLabel 补充主题文字色，QSplitter 分隔条改为透明以融入背景。
-    应用级规则优先级低于控件自身样式，不会覆盖 qfluentwidgets 组件。
+    原生标签单独更新文字颜色，保留应用调色板，避免干扰 Windows 窗口的明暗外观。
+    QSplitter 分隔条保持透明，控件自身指定的颜色不受影响。
     """
     app = QApplication.instance()
     if app is None:
         return
-    color = '#FFFFFF' if isDarkTheme() else '#000000'
-    app.setStyleSheet(f'QLabel {{ color: {color}; }}\n'
-                      'QSplitter::handle { background: transparent; }')
+    style = 'QSplitter::handle { background: transparent; }'
+    if app.styleSheet() != style:
+        app.setStyleSheet(style)
+    for widget in app.allWidgets():
+        if type(widget) is QLabel:
+            _patch_native_label(widget)
 
 
 def create_color_dialog(color, parent, title: str = '选择主题色'):
@@ -363,9 +405,166 @@ HELP_ICON_SIZE = 14
 HELP_ICON_MARGIN = 4
 
 
+def draw_centered_text(painter: QPainter, rect: QRectF, text: str) -> None:
+    """按字形实际墨迹边界将单行文字水平与视觉垂直居中绘制到 ``rect`` 内。"""
+    if not text:
+        return
+    metrics = QFontMetricsF(painter.font())
+    tbr = metrics.tightBoundingRect(text)
+    x = rect.center().x() - metrics.horizontalAdvance(text) / 2.0
+    if tbr.isEmpty():
+        baseline = rect.top() + (rect.height() - metrics.height()) / 2.0 + metrics.ascent()
+    else:
+        baseline = rect.center().y() - tbr.center().y()
+    painter.drawText(QPointF(x, baseline), text)
+
+
+def widget_text_ink_center_y(widget: QWidget, *, first_line: bool = False) -> float | None:
+    """返回标签或按钮文字墨迹在其自身坐标系中的视觉垂直中心。"""
+    if widget is None or not isValid(widget):
+        return None
+    if isinstance(widget, QLabel):
+        raw = widget.text()
+        text = raw.strip()
+        if not text:
+            return None
+        sample = next((line for line in raw.splitlines() if line.strip()), text)
+        metrics = QFontMetricsF(widget.font())
+        tbr = metrics.tightBoundingRect(sample)
+        if tbr.isEmpty():
+            return None
+        contents = QRectF(widget.contentsRect())
+        valign = widget.alignment() & Qt.AlignmentFlag.AlignVertical_Mask
+        if widget.wordWrap():
+            wrapped = metrics.boundingRect(
+                QRectF(0.0, 0.0, max(1.0, contents.width()), 1e6),
+                int(widget.alignment()) | int(Qt.TextFlag.TextWordWrap),
+                raw,
+            )
+            text_h = min(contents.height(), max(metrics.height(), wrapped.height()))
+            if valign == Qt.AlignmentFlag.AlignTop:
+                top_y = contents.top()
+            elif valign == Qt.AlignmentFlag.AlignBottom:
+                top_y = contents.bottom() - text_h
+            else:
+                top_y = contents.top() + (contents.height() - text_h) / 2.0
+            if first_line or wrapped.height() <= metrics.height() * 1.4:
+                return top_y + metrics.ascent() + tbr.center().y()
+            first_top = top_y + metrics.ascent() + tbr.top()
+            last_bot = top_y + text_h - metrics.height() + metrics.ascent() + tbr.bottom()
+            return (first_top + last_bot) / 2.0
+
+        if valign == Qt.AlignmentFlag.AlignTop:
+            line_top = contents.top()
+        elif valign == Qt.AlignmentFlag.AlignBottom:
+            line_top = contents.bottom() - metrics.height()
+        else:
+            line_top = contents.top() + (contents.height() - metrics.height()) / 2.0
+        return line_top + metrics.ascent() + tbr.center().y()
+
+    if isinstance(widget, QAbstractButton):
+        text = widget.text().strip()
+        if not text:
+            return None
+        metrics = QFontMetricsF(widget.font())
+        tbr = metrics.tightBoundingRect(text)
+        if tbr.isEmpty():
+            return None
+        rect = QRectF(widget.rect())
+        baseline = rect.top() + (rect.height() - metrics.height()) / 2.0 + metrics.ascent()
+        return baseline + tbr.center().y()
+
+    return None
+
+
+def _find_layout_chain(layout: QLayout, target: QWidget):
+    for i in range(layout.count()):
+        item = layout.itemAt(i)
+        if item is None:
+            continue
+        if item.widget() is target:
+            return [(layout, item)]
+        sub = item.layout()
+        if sub is not None:
+            found = _find_layout_chain(sub, target)
+            if found is not None:
+                return [(layout, item), *found]
+    return None
+
+
+def find_row_text_anchor(widget: QWidget) -> tuple[QWidget | None, bool]:
+    """在同行横向布局中查找用于视觉对齐的文字参考控件，并返回是否顶对齐首行。"""
+    parent = widget.parentWidget()
+    if parent is None or not isValid(parent):
+        return None, False
+    root_layout = parent.layout()
+    if root_layout is None:
+        return None, False
+    chain = _find_layout_chain(root_layout, widget)
+    if not chain:
+        return None, False
+
+    top_aligned = False
+    for lay, item in reversed(chain):
+        if not isinstance(lay, QHBoxLayout):
+            break
+        if item.alignment() & Qt.AlignmentFlag.AlignTop:
+            top_aligned = True
+        label_candidate = None
+        button_candidate = None
+        for i in range(lay.count()):
+            sib_item = lay.itemAt(i)
+            sib = sib_item.widget() if sib_item is not None else None
+            if (
+                sib is None
+                or sib is widget
+                or not isValid(sib)
+                or not sib.isVisibleTo(parent)
+                or isinstance(sib, InfoBadge)
+                or getattr(sib, '_is_optical_inline_item', False)
+            ):
+                continue
+            if isinstance(sib, QLabel) and sib.text().strip():
+                label_candidate = sib
+                break
+            if button_candidate is None and isinstance(sib, QAbstractButton) and sib.text().strip():
+                button_candidate = sib
+        chosen = label_candidate or button_candidate
+        if chosen is not None:
+            return chosen, top_aligned
+    return None, top_aligned
+
+
+def row_optical_center_y(widget: QWidget, *, anchor: QWidget | None = None) -> float | None:
+    """计算同行文字参考控件在 ``widget`` 自身坐标系下的视觉中心 Y。"""
+    first_line = False
+    if anchor is not None:
+        if not isValid(anchor) or not anchor.isVisible():
+            return None
+        if isinstance(anchor, QLabel) and anchor.wordWrap():
+            first_line = True
+    else:
+        anchor, first_line = find_row_text_anchor(widget)
+        if anchor is None:
+            return None
+
+    anchor_y = widget_text_ink_center_y(anchor, first_line=first_line)
+    if anchor_y is None:
+        return None
+
+    if anchor.parentWidget() is widget.parentWidget():
+        return anchor_y + float(anchor.y() - widget.y())
+    common = widget.window()
+    if common is None or anchor.window() is not common:
+        return None
+    offset = anchor.mapTo(common, QPoint()).y() - widget.mapTo(common, QPoint()).y()
+    return anchor_y + float(offset)
+
+
 class _HelpIcon(IconWidget):
     """在控件内部留出绘制边距，容纳分数缩放下的抗锯齿边缘。"""
 
+    _is_optical_inline_item = True
     title = None
 
     def paintEvent(self, event):
@@ -375,12 +574,9 @@ class _HelpIcon(IconWidget):
         margin = HELP_ICON_MARGIN
         rect = QRectF(self.rect()).adjusted(margin, margin, -margin, -margin)
         if self.title is not None and self.title.text():
-            metrics = QFontMetricsF(self.title.font())
-            contents = self.title.contentsRect()
-            baseline = contents.top() + (contents.height() - metrics.height()) / 2 + metrics.ascent()
-            center = baseline + metrics.tightBoundingRect(self.title.text()).center().y()
-            center += self.title.mapTo(self.parentWidget(), QPoint()).y() - self.y()
-            rect.moveCenter(QPointF(rect.center().x(), center))
+            center = row_optical_center_y(self, anchor=self.title)
+            if center is not None:
+                rect.moveCenter(QPointF(rect.center().x(), center))
         drawIcon(self._icon, painter, rect)
 
 
@@ -440,6 +636,15 @@ _ACCENT_TEXT_RULE = '\n'.join((
 _widget_patcher = None
 
 
+def _patch_native_label(widget):
+    # Qt 会在父控件应用样式时保留子标签的调色板，需要单独更新原生标签。
+    palette = widget.palette()
+    color = QColor('#FFFFFF' if isDarkTheme() else '#000000')
+    if palette.color(QPalette.ColorRole.WindowText) != color:
+        palette.setColor(QPalette.ColorRole.WindowText, color)
+        widget.setPalette(palette)
+
+
 def _patch_accent_button(widget):
     """将白字规则追加到强调色按钮自身的样式表。
 
@@ -464,12 +669,310 @@ def _use_point_font(widget):
     widget.setFont(font)
 
 
+# 分数缩放下的投影物理像素对齐
+
+_FLUENT_SHADOW_MODULES = (
+    'qfluentwidgets.common.animation',
+    'qfluentwidgets.components.date_time.calendar_view',
+    'qfluentwidgets.components.date_time.picker_base',
+    'qfluentwidgets.components.dialog_box.mask_dialog_base',
+    'qfluentwidgets.components.widgets.flyout',
+    'qfluentwidgets.components.widgets.menu',
+    'qfluentwidgets.components.widgets.tab_view',
+    'qfluentwidgets.components.widgets.teaching_tip',
+    'qfluentwidgets.components.widgets.tool_tip',
+    'qfluentwidgets.window.splash_screen',
+)
+
+_INDIRECT_SHADOW_ATTRS = ('container', 'iconWidget')
+
+_shadows_aligned = False
+
+
+def _align_shadow_origin(coord: float, dpr: float) -> int:
+    """向下寻找不超过 ``coord`` 且乘以 ``dpr`` 落到整数物理像素的逻辑坐标。"""
+    start = math.floor(coord)
+    best = start
+    best_err = 1.0
+    # 常见 Windows / Qt 分数缩放分母为 2/4/8/16（如 1.25、1.5、1.75），最多回退 64px 即可找到精确解或最优近似。
+    for candidate in range(start, start - 64, -1):
+        scaled = candidate * dpr
+        err = abs(scaled - round(scaled))
+        if err < 1e-6:
+            return candidate
+        if err < best_err:
+            best_err = err
+            best = candidate
+    return best
+
+
+class AlignedDropShadowEffect(QGraphicsDropShadowEffect):
+    """在分数缩放下把投影离屏缓冲的左上角对齐到整数物理像素。
+
+    Qt 绘制 ``QGraphicsDropShadowEffect`` 时会把目标控件先渲染到离屏像素图再贴回窗口；
+    当投影扩展后的窗口逻辑起点乘以 ``devicePixelRatioF()`` 不是整数时，贴回会产生亚像素重采样，
+    导致下拉菜单、弹窗、气泡提示等浮层内文字发虚、笔画粗细不均。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._target_ref = None
+        self._bound = False
+
+    def _bind_target(self, widget: QWidget):
+        if isinstance(widget, QWidget) and isValid(widget):
+            self._target_ref = weakref.ref(widget)
+            self._bound = True
+
+    def _target_widget(self):
+        if self._bound:
+            cached = self._target_ref() if self._target_ref is not None else None
+            if cached is not None and isValid(cached) and cached.graphicsEffect() is self:
+                return cached
+            self._target_ref = None
+            return None
+
+        parent = self.parent()
+        if isinstance(parent, QWidget) and isValid(parent):
+            if parent.graphicsEffect() is self:
+                self._bind_target(parent)
+                return parent
+            # ToolTip / SplashScreen 把外层窗口作为 parent，实际效果挂载在子控件上。
+            # 不调用 findChildren()，避免父控件析构期间遍历半销毁的子控件列表触发 Qt 断言中止。
+            for attr in _INDIRECT_SHADOW_ATTRS:
+                child = getattr(parent, attr, None)
+                if isinstance(child, QWidget) and isValid(child) and child.graphicsEffect() is self:
+                    self._bind_target(child)
+                    return child
+            return None
+
+        # DropShadowAnimation 把动画对象作为 parent，实际效果挂载在动画所属控件上。
+        if parent is not None and isValid(parent):
+            grand = parent.parent()
+            if isinstance(grand, QWidget) and isValid(grand) and grand.graphicsEffect() is self:
+                self._bind_target(grand)
+                return grand
+        return None
+
+    def boundingRectFor(self, rect: QRectF) -> QRectF:
+        bounds = super().boundingRectFor(rect)
+        if not self.isEnabled() or rect.isEmpty() or bounds.isEmpty() or QApplication.closingDown():
+            return bounds
+        target = self._target_widget()
+        if target is None:
+            return bounds
+        dpr = target.devicePixelRatioF()
+        if dpr <= 0 or float(dpr).is_integer():
+            return bounds
+
+        window = target.window()
+        origin = target.mapTo(window, QPoint()) if window is not None else QPoint()
+        eff_x = float(origin.x()) - (rect.left() - bounds.left())
+        eff_y = float(origin.y()) - (rect.top() - bounds.top())
+        extra_left = eff_x - _align_shadow_origin(eff_x, dpr)
+        extra_top = eff_y - _align_shadow_origin(eff_y, dpr)
+        return bounds.adjusted(-extra_left, -extra_top, 0.0, 0.0)
+
+
+def align_fluent_shadows():
+    """幂等替换 qfluentwidgets 的投影效果类，覆盖菜单、弹窗、提示等所有浮层组件。"""
+    global _shadows_aligned
+    if _shadows_aligned:
+        return
+    for name in _FLUENT_SHADOW_MODULES:
+        try:
+            module = importlib.import_module(name)
+        except Exception:
+            continue
+        if getattr(module, 'QGraphicsDropShadowEffect', None) is QGraphicsDropShadowEffect:
+            module.QGraphicsDropShadowEffect = AlignedDropShadowEffect
+    for name, module in list(sys.modules.items()):
+        if not name.startswith('qfluentwidgets.') or module is None:
+            continue
+        if getattr(module, 'QGraphicsDropShadowEffect', None) is QGraphicsDropShadowEffect:
+            module.QGraphicsDropShadowEffect = AlignedDropShadowEffect
+    _shadows_aligned = True
+
+
+_menus_patched = False
+
+
+def _sync_round_menu_icon_slots(menu, *, skip_action=None, skip_submenu=None):
+    """菜单首次出现图标条目时，为先前加入的无图标条目补齐占位图标和文本缩进。"""
+    for existing in menu._actions:
+        if existing is skip_action:
+            continue
+        item = existing.property('item')
+        if item is None or menu.view.itemWidget(item) is not None:
+            continue
+        item.setIcon(menu._createItemIcon(existing))
+        menu._adjustItemText(item, existing)
+    for submenu in menu._subMenus:
+        if submenu is skip_submenu:
+            continue
+        item = submenu.menuItem
+        if item is None:
+            continue
+        item.setIcon(menu._createItemIcon(submenu))
+        title = ' ' + submenu.title()
+        item.setText(title)
+        width = 72 + menu.view.fontMetrics().boundingRect(title).width()
+        item.setSizeHint(QSize(width, menu.itemHeight))
+        widget = menu.view.itemWidget(item)
+        if widget is not None:
+            widget.resize(item.sizeHint())
+    menu.view.adjustSize()
+
+
+def patch_fluent_menus():
+    """幂等修正 qfluentwidgets ``RoundMenu`` 的清空残留与图标列对齐缺陷。"""
+    global _menus_patched
+    if _menus_patched:
+        return
+
+    orig_clear = RoundMenu.clear
+    orig_create_action_item = RoundMenu._createActionItem
+    orig_create_submenu_item = RoundMenu._createSubMenuItem
+
+    def _clear(self):
+        for action in list(self._actions):
+            try:
+                action.changed.disconnect(self._onActionChanged)
+            except (RuntimeError, TypeError):
+                pass
+        orig_clear(self)
+        # RoundMenu.addSeparator() 直接向 view 追加项而不记入 _actions，原 clear() 会残留分隔线。
+        if self.view.count():
+            self.view.clear()
+        if self.timer.isActive():
+            self.timer.stop()
+        self.lastHoverItem = None
+        self.lastHoverSubMenuItem = None
+        # MenuActionListWidget.adjustSize() 通过 setFixedSize 锁定了 minimumWidth，清空时须归零以便重建后回缩。
+        self.view.setMinimumWidth(0)
+        self.view.adjustSize()
+        self.adjustSize()
+
+    def _add_separator(self):
+        # 分隔线按视口全宽绘制，无需用当前 view 宽度撑大 sizeHint，避免反复重建时宽度逐次 +2px 膨胀。
+        item = QListWidgetItem()
+        item.setFlags(Qt.ItemFlag.NoItemFlags)
+        item.setSizeHint(QSize(1, 9))
+        self.view.addItem(item)
+        item.setData(Qt.ItemDataRole.DecorationRole, 'seperator')
+        self.adjustSize()
+
+    def _create_action_item(self, action, before=None):
+        had_icon = self._hasItemIcon()
+        item = orig_create_action_item(self, action, before)
+        if not had_icon and self._hasItemIcon():
+            _sync_round_menu_icon_slots(self, skip_action=action)
+        return item
+
+    def _create_submenu_item(self, menu):
+        had_icon = self._hasItemIcon()
+        item, widget = orig_create_submenu_item(self, menu)
+        if not had_icon and self._hasItemIcon():
+            _sync_round_menu_icon_slots(self, skip_submenu=menu)
+        return item, widget
+
+    RoundMenu.clear = _clear
+    RoundMenu.addSeparator = _add_separator
+    RoundMenu._createActionItem = _create_action_item
+    RoundMenu._createSubMenuItem = _create_submenu_item
+    _menus_patched = True
+
+
+_badges_patched = False
+_BADGE_OPTICAL_MARGIN = 2
+
+
+def patch_fluent_badges():
+    """幂等修正 qfluentwidgets ``InfoBadge`` 的文字视觉居中与同行文字对齐。"""
+    global _badges_patched
+    if _badges_patched:
+        return
+
+    orig_paint = InfoBadge.paintEvent
+    orig_size_hint = InfoBadge.sizeHint
+    orig_min_size_hint = InfoBadge.minimumSizeHint
+
+    def _inline_size(self, base: QSize) -> QSize:
+        if type(self) is not InfoBadge or self.manager is not None:
+            return base
+        pill_h = max(18, base.height())
+        return QSize(base.width(), pill_h + _BADGE_OPTICAL_MARGIN * 2)
+
+    def _size_hint(self) -> QSize:
+        return _inline_size(self, orig_size_hint(self))
+
+    def _min_size_hint(self) -> QSize:
+        return _inline_size(self, orig_min_size_hint(self))
+
+    def _paint_event(self, event):
+        if type(self) is not InfoBadge:
+            orig_paint(self, event)
+            return
+        painter = QPainter(self)
+        painter.setRenderHints(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self._backgroundColor())
+
+        full_h = float(self.height())
+        if self.manager is not None:
+            pill_h = full_h
+            top = 0.0
+        else:
+            pill_h = min(full_h, float(max(18, orig_size_hint(self).height())))
+            target_y = row_optical_center_y(self)
+            center_y = target_y if target_y is not None else full_h / 2.0
+            top = max(0.0, min(full_h - pill_h, center_y - pill_h / 2.0))
+
+        pill_rect = QRectF(0.0, top, float(self.width()), pill_h)
+        radius = pill_rect.height() / 2.0
+        painter.drawRoundedRect(pill_rect, radius, radius)
+
+        painter.setFont(self.font())
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        draw_centered_text(painter, pill_rect, self.text())
+
+    InfoBadge.sizeHint = _size_hint
+    InfoBadge.minimumSizeHint = _min_size_hint
+    InfoBadge.paintEvent = _paint_event
+    _badges_patched = True
+
+
+def _patch_shadow_effect(widget):
+    """把控件上已挂载的原生投影替换为物理像素对齐版本，并绑定对齐投影的目标控件。"""
+    if not isinstance(widget, QWidget):
+        return
+    effect = widget.graphicsEffect()
+    if isinstance(effect, AlignedDropShadowEffect):
+        effect._bind_target(widget)
+        return
+    if type(effect) is not QGraphicsDropShadowEffect:
+        return
+    aligned = AlignedDropShadowEffect(widget)
+    aligned.setBlurRadius(effect.blurRadius())
+    aligned.setOffset(effect.offset())
+    aligned.setColor(effect.color())
+    aligned.setEnabled(effect.isEnabled())
+    aligned._bind_target(widget)
+    for owner in (widget, widget.parentWidget()):
+        if owner is not None and getattr(owner, 'shadowEffect', None) is effect:
+            owner.shadowEffect = aligned
+    widget.setGraphicsEffect(aligned)
+
+
 def _patch_widget(widget):
     """对单个控件应用全部修正。"""
+    if type(widget) is QLabel:
+        _patch_native_label(widget)
     if isinstance(widget, ACCENT_BUTTON_TYPES):
         _patch_accent_button(widget)
     if isinstance(widget, QToolButton):
         _use_point_font(widget)
+    _patch_shadow_effect(widget)
 
 
 class _WidgetPatcher(QObject):
@@ -493,11 +996,9 @@ def _patch_widgets():
     app = QApplication.instance()
     if app is None:
         return
-
-    for widget in app.allWidgets():
-        _patch_widget(widget)
-
     if _widget_patcher is None:
+        for widget in app.allWidgets():
+            _patch_widget(widget)
         _widget_patcher = _WidgetPatcher()
         app.installEventFilter(_widget_patcher)
 

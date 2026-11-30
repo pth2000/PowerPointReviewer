@@ -50,6 +50,8 @@ class SessionHistoryDialog(ThemedDialog):
         self._rows = {}
         self._pending_rows = deque()
         self._loader = None
+        self._cleaning = False
+        self._cleanup_result = None
         self._reload_pending = False
         self._closing = False
         self._close_result = self.DialogCode.Rejected
@@ -152,19 +154,10 @@ class SessionHistoryDialog(ThemedDialog):
             self._start_scan(records=False)
 
     def clean_orphan_audio(self):
-        """确认后删除未被任何历史记录引用的音频。"""
-        try:
-            removed, freed = audio_cache.clear_orphans(self.active_cache_keys)
-        except Exception as e:
-            self._show_error('清理失败', f'详情：{e}')
+        """在后台删除未被历史记录或当前讲稿引用的音频。"""
+        if self._loader is not None or self._closing:
             return
-
-        self.refresh_cache_label()
-        if removed:
-            self._show_success(
-                '清理完成', f'已删除 {removed} 条闲置音频，释放 {audio_cache.format_size(freed)}')
-        else:
-            self._show_success('没有闲置音频', '现有音频均保留用于历史记录播放')
+        self._start_scan(records=False, cleanup=True)
 
     def get_selected_record_path(self) -> Path | None:
         """返回单条已选记录路径，多选或未选时返回 ``None``。"""
@@ -180,27 +173,43 @@ class SessionHistoryDialog(ThemedDialog):
             return
         self._start_scan()
 
-    def _start_scan(self, *, records=True):
+    def _start_scan(self, *, records=True, cleanup=False):
         if self._closing:
             return
         if records:
             self.table.setRowCount(0)
             self._rows.clear()
             self.selected_record_path = None
-        self.cache_label.setText('正在读取历史记录…' if records else '正在统计音频缓存…')
+        self._cleaning = cleanup
+        self._cleanup_result = None
+        self.cache_label.setText('正在清理闲置音频…' if cleanup else
+                                 '正在读取历史记录…' if records else '正在统计音频缓存…')
+        self.clean_button.setText('正在清理…' if cleanup else '清理闲置音频')
         self.refresh_button.setEnabled(False)
         self.clean_button.setEnabled(False)
-        task = HistoryScanTask(self.session_root_path, self, records=records)
+        task = HistoryScanTask(self.session_root_path, self, records=records,
+                               cleanup=cleanup, protected_keys=self.active_cache_keys)
         self._loader = task
         task.batch_ready.connect(lambda rows: self._receive_batch(task, rows))
         task.cache_ready.connect(lambda value: self.cache_label.setText(f'音频缓存：{value}')
                                  if task is self._loader and not self._closing else None)
-        task.failed.connect(lambda message: self._show_error('历史记录读取失败', message)
-                            if task is self._loader and not self._closing and not self._reload_pending else None)
+        task.cleaned.connect(lambda removed, freed: self._set_cleanup_result(task, removed, freed))
+        task.failed.connect(lambda message: self._scan_failed(task, message))
         task.finished.connect(lambda: self._scan_finished(task))
         if records:
             self._filter_rows()
+        self._update_action_buttons_state()
         task.start()
+
+    def _set_cleanup_result(self, task, removed, freed):
+        if task is self._loader and not self._closing:
+            self._cleanup_result = removed, freed
+
+    def _scan_failed(self, task, message):
+        if task is self._loader and not self._closing and not self._reload_pending:
+            self._cleanup_result = None
+            self.cache_label.setText('音频缓存：暂不可用')
+            self._show_error('清理失败' if self._cleaning else '历史记录读取失败', message)
 
     def _receive_batch(self, task, rows):
         if task is self._loader and not self._closing and not self._reload_pending:
@@ -240,6 +249,8 @@ class SessionHistoryDialog(ThemedDialog):
             self._finish_loading()
 
     def _finish_loading(self):
+        self._cleaning = False
+        self.clean_button.setText('清理闲置音频')
         self.refresh_button.setEnabled(True)
         self.clean_button.setEnabled(True)
         visible = [row for row in range(self.table.rowCount()) if not self.table.isRowHidden(row)]
@@ -251,6 +262,14 @@ class SessionHistoryDialog(ThemedDialog):
         self._selected_after_load = None
         self._update_action_buttons_state()
         self.records_loaded.emit()
+        result, self._cleanup_result = self._cleanup_result, None
+        if result is not None:
+            removed, freed = result
+            if removed:
+                self._show_success('清理完成',
+                                   f'已删除 {removed} 条闲置音频，释放 {audio_cache.format_size(freed)}')
+            else:
+                self._show_success('没有闲置音频', '现有音频均保留用于历史记录播放')
 
     def _filter_row(self, row):
         query = self.search_edit.text().strip().casefold()
@@ -335,8 +354,13 @@ class SessionHistoryDialog(ThemedDialog):
         self.delete_button.setEnabled(selected_count > 0)
         self.delete_button.setText(
             f'删除选中记录（{selected_count}）' if selected_count > 1 else '删除选中记录')
+        if self._cleaning:
+            for button in (self.open_button, self.link_ppt_button, self.delete_button):
+                button.setEnabled(False)
 
     def accept_selected(self):
+        if self._cleaning:
+            return
         selected = self.selected_record_paths()
         if len(selected) != 1:
             return
@@ -352,6 +376,8 @@ class SessionHistoryDialog(ThemedDialog):
         self.accept()
 
     def associate_selected(self):
+        if self._cleaning:
+            return
         selected = self.selected_record_paths()
         if len(selected) != 1:
             return
@@ -378,6 +404,8 @@ class SessionHistoryDialog(ThemedDialog):
 
     def delete_selected(self):
         """删除选中记录，并按用户选择清理其独占音频。"""
+        if self._cleaning or self._closing:
+            return
         record_paths = [path for path in self.selected_record_paths() if path.exists()]
         if not record_paths:
             self.reload_records()
