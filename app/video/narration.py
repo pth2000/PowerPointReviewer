@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from PySide6.QtCore import QElapsedTimer, QObject, QTimer, QUrl, Signal
+from PySide6.QtCore import QCoreApplication, QElapsedTimer, QEvent, QObject, QTimer, QUrl, Signal
 from PySide6.QtMultimedia import (
     QAudioBuffer,
     QAudioBufferInput,
@@ -15,6 +15,7 @@ from app.video.audio import pcm_format
 from app.video.timeline import SAMPLE_RATE, TimelineAudio
 
 AUDIO_BIT_RATE = 128000
+STOP_TIMEOUT_MS = 10000
 
 
 class NarrationEncoder(QObject):
@@ -56,6 +57,9 @@ class NarrationEncoder(QObject):
         self.watchdog = QTimer(self)
         self.watchdog.setSingleShot(True)
         self.watchdog.timeout.connect(lambda: self._fail('配音保存超时，请检查输出目录和可用空间。'))
+        self.stop_timer = QTimer(self)
+        self.stop_timer.setSingleShot(True)
+        self.stop_timer.timeout.connect(self._stop_timed_out)
 
     def start(self):
         if self.state != 'idle':
@@ -124,9 +128,18 @@ class NarrationEncoder(QObject):
         self.state = 'stopping'
         self.timer.stop()
         self.watchdog.stop()
+        self.stop_timer.stop()
         self.audio.close()
         self.recorder.stop()
         if self.recorder.recorderState() == QMediaRecorder.RecorderState.StoppedState:
+            self._finish()
+        else:
+            self.stop_timer.start(STOP_TIMEOUT_MS)
+
+    def _stop_timed_out(self):
+        if self.state == 'stopping':
+            if not self.failure and self.outcome != 'cancelled':
+                self.failure = '配音编码停止超时，请重试。'
             self._finish()
 
     def _finish(self):
@@ -135,6 +148,7 @@ class NarrationEncoder(QObject):
         self.state = 'done'
         self.timer.stop()
         self.watchdog.stop()
+        self.stop_timer.stop()
         self.audio.close()
         if self.failure:
             self.failed.emit(self.failure)
@@ -144,3 +158,26 @@ class NarrationEncoder(QObject):
             self.failed.emit('配音文件未能保存完整，请重新导出。')
         else:
             self.finished.emit(str(self.target))
+
+
+def release_narration_encoder(encoder):
+    """停止编码器并立刻释放 QMediaRecorder 占用的输出文件句柄。"""
+    if encoder is None:
+        return
+    for name in ('timer', 'watchdog', 'stop_timer'):
+        timer = getattr(encoder, name, None)
+        if timer is not None:
+            timer.stop()
+    audio = getattr(encoder, 'audio', None)
+    if audio is not None:
+        audio.close()
+    session = getattr(encoder, 'session', None)
+    if session is not None:
+        session.setRecorder(None)
+        session.setAudioBufferInput(None)
+    delete_later = getattr(encoder, 'deleteLater', None)
+    if callable(delete_later):
+        delete_later()
+        if isinstance(encoder, QObject):
+            # 仅刷新当前编码器的延迟删除以释放文件句柄，避免影响全局其它待删对象。
+            QCoreApplication.sendPostedEvents(encoder, QEvent.Type.DeferredDelete)

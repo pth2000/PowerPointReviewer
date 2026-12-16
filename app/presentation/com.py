@@ -1,7 +1,10 @@
 """只连接运行中的演示软件，并从文稿注册补查其他实例。"""
 
+import contextlib
+import ctypes
 import os
 import re
+import sys
 import threading
 from pathlib import Path
 
@@ -26,6 +29,32 @@ def ensure_com() -> bool:
     except ImportError:
         return False
     return True
+
+
+@contextlib.contextmanager
+def com_apartment():
+    """在当前线程平衡初始化并释放 STA COM 套间，不撤销调用线程已有的初始化。"""
+    if sys.platform != 'win32':
+        yield False
+        return
+    ole32 = ctypes.WinDLL('ole32')
+    initialize = ole32.CoInitializeEx
+    initialize.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    initialize.restype = ctypes.c_long
+    uninitialize = ole32.CoUninitialize
+    uninitialize.argtypes = []
+    uninitialize.restype = None
+    result = initialize(None, 2)  # COINIT_APARTMENTTHREADED
+    if result < 0 and result != -2147417850:  # RPC_E_CHANGED_MODE：沿用调用线程已有的模式。
+        raise OSError(f'无法初始化演示软件连接：0x{result & 0xffffffff:08X}')
+    was_ready = getattr(_com_state, 'ready', False)
+    _com_state.ready = True
+    try:
+        yield True
+    finally:
+        _com_state.ready = was_ready
+        if result >= 0:
+            uninitialize()
 
 
 def application_pid(application):
@@ -106,7 +135,7 @@ def _identity(application):
         return id(application)
 
 
-def _rot_applications():
+def _rot_applications(seen=None):
     """仅读取 ROT 中现存的文稿对象；不绑定文件，也不启动程序。"""
     import pythoncom
     import win32com.client
@@ -128,6 +157,10 @@ def _rot_applications():
             if Path(str(document.FullName)).resolve() != Path(name).resolve():
                 continue
             application = document.Application
+            if seen is not None:
+                identity = _identity(application)
+                if any(identity == item for item in seen):
+                    continue
             library = application._oleobj_.GetTypeInfo().GetContainingTypeLib()[0]
             provider = _TYPELIB_PROVIDERS.get(str(library.GetLibAttr()[0]).upper())
             if provider is None:
@@ -154,7 +187,7 @@ def running_applications():
             yield prog_id, label, application
         except Exception:
             continue
-    for prog_id, label, application in _rot_applications():
+    for prog_id, label, application in _rot_applications(seen):
         identity = _identity(application)
         if any(identity == item for item in seen):
             continue

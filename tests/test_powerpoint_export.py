@@ -694,6 +694,36 @@ class NarrationEncoderTests(unittest.TestCase):
         self.assertEqual(encoder.target.read_bytes(), b'user audio')
         encoder.deleteLater()
 
+    def test_stop_timeout_aborts_cleanly_when_recorder_stalls(self):
+        from PySide6.QtMultimedia import QMediaRecorder
+
+        encoder = self.make_encoder()
+        outcomes = []
+        encoder.failed.connect(lambda text: outcomes.append(('failed', text)))
+        encoder.cancelled.connect(lambda: outcomes.append(('cancelled', '')))
+        encoder.STOP_TIMEOUT_MS = 20
+        with patch.object(encoder.recorder, 'recorderState', return_value=QMediaRecorder.RecorderState.RecordingState), \
+             patch.object(encoder.recorder, 'stop'):
+            encoder._stop('finished')
+            self.assertTrue(encoder.stop_timer.isActive())
+            encoder._stop_timed_out()
+        self.assertEqual(outcomes, [('failed', '配音编码停止超时，请重试。')])
+        self.assertFalse(encoder.stop_timer.isActive())
+        encoder.deleteLater()
+
+    def test_release_narration_encoder_only_flushes_target_deferred_delete(self):
+        from PySide6.QtCore import QObject
+        from shiboken6 import isValid
+
+        from app.video.narration import release_narration_encoder
+
+        encoder = self.make_encoder()
+        unrelated = QObject()
+        unrelated.deleteLater()
+        release_narration_encoder(encoder)
+        self.assertFalse(isValid(encoder))
+        self.assertTrue(isValid(unrelated))
+
 
 if __name__ == '__main__':
     unittest.main()

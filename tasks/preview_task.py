@@ -30,11 +30,13 @@ class PreviewTask(QThread):
                     return
                 Path(self.path).write_bytes(content)
             else:
-                self.tts_engine.save_file(self.text, self.path)
+                self.tts_engine.save_file(self.text, self.path, cancelled=self.isInterruptionRequested)
             if not self.isInterruptionRequested():
                 self.signal_finish.emit(self.path)
         except InterruptedError:
             return
         except Exception as e:
+            if self.isInterruptionRequested():
+                return
             get_logger().exception('试听配音生成失败')
             self.signal_error.emit(str(e))

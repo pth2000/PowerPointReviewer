@@ -420,18 +420,50 @@ def scroll_widget_into_view(
     QTimer.singleShot(0, scroll, _deferred_ensure)
 
 
-def bind_theme_refresh(widget: QWidget, callback) -> None:
+def bind_theme_refresh(widget: QWidget, callback, *, key: str | None = None):
     """安全订阅主题明暗与强调色切换：使用弱引用并在控件销毁后自动解绑，避免悬空回调。"""
+    if key is not None:
+        slots = getattr(widget, '_studio_theme_disconnects', None)
+        if slots is None:
+            slots = {}
+            widget._studio_theme_disconnects = slots
+        prev_disconnect = slots.pop(key, None)
+        if callable(prev_disconnect):
+            prev_disconnect()
+
     ref = weakref.ref(widget)
     color_sig = getattr(qconfig, 'themeColorChanged', None)
+    disconnected = False
 
-    def _disconnect():
+    def _disconnect_theme_signals():
+        nonlocal disconnected
+        if disconnected:
+            return False
+        disconnected = True
         for sig in (qconfig.themeChanged, color_sig):
             if sig is not None:
                 try:
                     sig.disconnect(_on_theme)
                 except (RuntimeError, TypeError):
                     pass
+        return True
+
+    def _on_destroyed(*_):
+        _disconnect_theme_signals()
+
+    def _disconnect(*_):
+        if not _disconnect_theme_signals():
+            return
+        obj = ref()
+        if obj is not None and isValid(obj):
+            try:
+                obj.destroyed.disconnect(_on_destroyed)
+            except (RuntimeError, TypeError):
+                pass
+            if key is not None:
+                obj_slots = getattr(obj, '_studio_theme_disconnects', None)
+                if isinstance(obj_slots, dict) and obj_slots.get(key) is _disconnect:
+                    obj_slots.pop(key, None)
 
     def _on_theme(*_):
         obj = ref()
@@ -443,7 +475,10 @@ def bind_theme_refresh(widget: QWidget, callback) -> None:
     qconfig.themeChanged.connect(_on_theme)
     if color_sig is not None:
         color_sig.connect(_on_theme)
-    widget.destroyed.connect(lambda *_: _disconnect())
+    widget.destroyed.connect(_on_destroyed)
+    if key is not None:
+        widget._studio_theme_disconnects[key] = _disconnect
+    return _disconnect
 
 
 def make_divider(parent=None, *, vertical: bool = False) -> QFrame:
@@ -505,7 +540,7 @@ def style_accept_button(button: QPushButton) -> None:
 
     button.setCursor(Qt.CursorShape.PointingHandCursor)
     _apply(button)
-    bind_theme_refresh(button, _apply)
+    bind_theme_refresh(button, _apply, key='button_style')
 
 
 def style_accent_soft_button(button: QPushButton) -> None:
@@ -525,7 +560,7 @@ def style_accent_soft_button(button: QPushButton) -> None:
 
     button.setCursor(Qt.CursorShape.PointingHandCursor)
     _apply(button)
-    bind_theme_refresh(button, _apply)
+    bind_theme_refresh(button, _apply, key='button_style')
 
 
 def style_ghost_button(button: QPushButton, *, muted: bool = False, compact: bool = False) -> None:
@@ -547,7 +582,7 @@ def style_ghost_button(button: QPushButton, *, muted: bool = False, compact: boo
 
     button.setCursor(Qt.CursorShape.PointingHandCursor)
     _apply(button)
-    bind_theme_refresh(button, _apply)
+    bind_theme_refresh(button, _apply, key='button_style')
 
 
 class _PaddedIconEngine(QIconEngine):
@@ -618,7 +653,7 @@ def style_micro_action_button(
         )
 
     _apply(button)
-    bind_theme_refresh(button, _apply)
+    bind_theme_refresh(button, _apply, key='button_style')
 
 
 def style_studio_text_edit(
@@ -698,7 +733,7 @@ def style_outline_button(button: QPushButton) -> None:
 
     button.setCursor(Qt.CursorShape.PointingHandCursor)
     _apply(button)
-    bind_theme_refresh(button, _apply)
+    bind_theme_refresh(button, _apply, key='button_style')
 
 
 class InlineChipButton(QPushButton):

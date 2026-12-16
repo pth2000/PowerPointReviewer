@@ -119,12 +119,18 @@ class StudioWordReadingTask(QThread):
             return
         except ResponseParseError as exc:
             coalescer.flush()
+            if self.isInterruptionRequested():
+                self.cancelled_signal.emit()
+                return
             detail = f'{exc}\n\n模型原始回复：\n{exc.raw_text or "（空）"}'
             self.failed.emit(str(exc), detail)
             return
         except Exception as exc:
-            get_logger().exception('讲稿读法推荐失败')
             coalescer.flush()
+            if self.isInterruptionRequested():
+                self.cancelled_signal.emit()
+                return
+            get_logger().exception('讲稿读法推荐失败')
             full = str(exc)
             self.failed.emit(full.split('\n\n', 1)[0], full)
             return
@@ -171,16 +177,29 @@ class StudioOptimizeTask(QThread):
 
     def run(self):
         coalescer = _StreamCoalescer(self.stream_delta.emit)
+        succeeded = 0
+        failed = 0
+        cached_pages = 0
+        guarded_terms: list[str] = []
 
         def _on_trace_start(title: str) -> None:
             coalescer.reset()
             self.trace_started.emit(title)
 
         def _on_page_ready(page: int, suggestions, from_cache: bool, guarded) -> None:
+            nonlocal succeeded, cached_pages
+            succeeded += 1
+            if from_cache:
+                cached_pages += 1
+            for term in guarded or ():
+                if term not in guarded_terms:
+                    guarded_terms.append(term)
             coalescer.flush()
             self.page_ready.emit(page, suggestions, from_cache, guarded)
 
         def _on_page_failed(page: int, message: str, detail: str) -> None:
+            nonlocal failed
+            failed += 1
             coalescer.flush()
             self.page_failed.emit(page, message, detail)
 
@@ -205,6 +224,17 @@ class StudioOptimizeTask(QThread):
             )
         except Exception as exc:
             coalescer.flush()
+            if self.isInterruptionRequested():
+                self.finished_summary.emit({
+                    'total_pages': len(self.selected_pages),
+                    'succeeded': succeeded,
+                    'failed': failed,
+                    'cached_pages': cached_pages,
+                    'cancelled': True,
+                    'guarded_terms': guarded_terms,
+                    'skipped_edits': 0,
+                })
+                return
             get_logger().exception('讲稿审校任务失败')
             self.failed.emit('讲稿优化中断，请查看错误详情后重试。', str(exc))
             return

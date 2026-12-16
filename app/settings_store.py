@@ -6,6 +6,7 @@
 
 import copy
 import json
+import tempfile
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer
@@ -41,6 +42,14 @@ class AppSettings:
         'slideshow_follow_page': True,
         'slideshow_sync_navigation': True,
         'slideshow_stop_on_exit': True,
+        'compact_mode_auto_enter': False,
+        'compact_mode_screen': 'slideshow',
+        'compact_mode_orientation': 'horizontal',
+        'compact_mode_font_size': 'medium',
+        'compact_mode_show_script': False,
+        'compact_mode_hide_capture': False,
+        'compact_mode_position': {},
+        'compact_mode_size': {},
         'resume_last_session': True,
         'last_session': {},
         'auto_check_updates': True,
@@ -178,17 +187,29 @@ class ConfigStore(QObject):
     def save(self) -> bool:
         """原子写入合并后的配置，成功时返回 ``True``。"""
         self._save_timer.stop()
+        temp_path = None
         try:
             data = self.tts_engine.export_persistent_state()
             data['app'] = self.app_settings.to_dict()
             self.path.parent.mkdir(parents=True, exist_ok=True)
             # 旁路写入后再替换，避免进程中断留下无法解析的半截 JSON。
-            temp_path = self.path.with_suffix('.json.tmp')
-            with temp_path.open('w', encoding='utf-8') as f:
+            with tempfile.NamedTemporaryFile(
+                'w',
+                encoding='utf-8',
+                dir=self.path.parent,
+                prefix=f'.{self.path.stem}.',
+                suffix='.tmp',
+                delete=False,
+            ) as f:
+                temp_path = Path(f.name)
                 json.dump(data, f, ensure_ascii=False, indent=2)
             temp_path.replace(self.path)
+            temp_path = None
         except Exception:
             get_logger().exception('配置保存失败：%s', self.path)
             return False
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
 
         return True

@@ -10,14 +10,14 @@ from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
-from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QThread, QTimer, Signal
+from PySide6.QtCore import QEventLoop, QThread, QTimer, Signal
 
 from app.presentation.com import application_candidates, application_pid, running_applications
 from app.presentation.visibility import hidden_shape_ids
 from app.video.eta import RemainingTimeDisplay, RemainingTimeEstimator
 from app.video.export_progress import ExportProgressMonitor, powerpoint_process_id
 from app.video.mux import MuxCancelled, build_video_captions, mux_video
-from app.video.narration import NarrationEncoder
+from app.video.narration import NarrationEncoder, release_narration_encoder
 from app.video.native_media import ensure_native_media_available, join_narration, probe_media
 from app.video.powerpoint_timing import (
     build_powerpoint_schedule,
@@ -159,13 +159,12 @@ def _bound_effect(timing, effect, tick_us, page):
     if effect.indefinite:
         existing = float(timing.RepeatDuration)
         limit = min(existing, available) if existing > 0 else available
-        if effect.indefinite:
-            duration = float(timing.Duration) * (2 if int(timing.AutoReverse) == -1 else 1)
-            if not math.isfinite(duration) or duration < 0:
-                raise ValueError(f'第 {page} 页的动画时长无法确认。')
-            # 导出区间已经确定，把无界循环编译为足够覆盖区间的有限循环。
-            # 仅写 RepeatDuration 而保留无限标记时，PowerPoint 仍可能等待下一次点击。
-            timing.RepeatCount = min(2147483647, max(1, math.ceil(limit / duration))) if duration else 1
+        duration = float(timing.Duration) * (2 if int(timing.AutoReverse) == -1 else 1)
+        if not math.isfinite(duration) or duration < 0:
+            raise ValueError(f'第 {page} 页的动画时长无法确认。')
+        # 导出区间已经确定，把无界循环编译为足够覆盖区间的有限循环。
+        # 仅写 RepeatDuration 而保留无限标记时，PowerPoint 仍可能等待下一次点击。
+        timing.RepeatCount = min(2147483647, max(1, math.ceil(limit / duration))) if duration else 1
         timing.RepeatDuration = limit
     elif _effect_duration(timing, page) > available:
         timing.RepeatDuration = available
@@ -428,9 +427,7 @@ def _export_presentation_video(source, timeline, directory, options, *, progress
             raise VideoExportUnavailable(f'无法启动{provider}，请确认已安装并能正常打开文稿。') from exc
         provider = _require_video_export(application)
         pid = powerpoint_process_id(application) if provider == 'PowerPoint' else None
-        app_pid = application_pid(application)
-        if provider == 'PowerPoint':
-            app_pid = pid
+        app_pid = pid if provider == 'PowerPoint' else application_pid(application)
         owned_pid = app_pid if app_pid and app_pid not in original_pids else None
         if provider == 'PowerPoint':
             _check_powerpoint_version(application, options)
@@ -504,8 +501,14 @@ def _export_presentation_video(source, timeline, directory, options, *, progress
                     transition.AdvanceTime = .24
                 return render(probe, directory / (name + '.mp4'), 60)
             finally:
-                probe.Saved = -1
-                probe.Close()
+                try:
+                    probe.Saved = -1
+                except Exception:
+                    logger.warning('无法标记校准文稿为已保存', exc_info=True)
+                try:
+                    probe.Close()
+                except Exception:
+                    logger.warning('无法关闭校准文稿', exc_info=True)
 
         report('正在准备文稿…', -1)
         baseline_one = calibrate(pages[:1], False, 'calibration-one')
@@ -680,11 +683,7 @@ class PowerPointExportTask(QThread):
                 QTimer.singleShot(0, encoder.start)
                 loop.exec()
                 cancel_timer.stop()
-                encoder.session.setRecorder(None)
-                encoder.session.setAudioBufferInput(None)
-                encoder.deleteLater()
-                # recorder 已停止，释放文件句柄后才能清理独占目录。
-                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                release_narration_encoder(encoder)
                 if self.isInterruptionRequested() or outcome == ['cancelled']:
                     raise MuxCancelled()
                 if errors or outcome != ['done']:

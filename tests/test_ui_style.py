@@ -120,6 +120,10 @@ class UiStyleTests(SyncPlaybackFixture):
         self.assertEqual(len(titles), 5)
         for label in titles:
             self.assertEqual(self.style(label), self.style(self.settings.engineSelectPathLabel))
+        compact_titles = self.settings.compact_mode_card.findChildren(StrongBodyLabel)
+        self.assertEqual(len(compact_titles), 3)
+        for label in compact_titles:
+            self.assertEqual(self.style(label), self.style(self.settings.engineSelectPathLabel))
 
     def test_font_family_changes_preserve_title_and_body_hierarchy(self):
         labels = (self.page.notesPathShowLabel, self.page.statusLabel,
@@ -411,5 +415,27 @@ class UiStyleTests(SyncPlaybackFixture):
         theme.apply_theme('light', theme.DEFAULT_COLOR)
         self.qt.processEvents()
 
+    def test_fluent_styles_retain_app_owned_qstyle_instances(self):
+        import sys
 
+        from qfluentwidgets import PlainTextEdit
+        from qfluentwidgets.common import style_sheet as fluent_style_sheet
+        from shiboken6 import isValid, ownedByPython
 
+        menu = IconMenu()
+        self.addCleanup(menu.deleteLater)
+        fusion = theme._SHARED_FACTORY_STYLES.get('fusion')
+        self.assertIsNotNone(fusion)
+        self.assertTrue(isValid(fusion))
+        self.assertIs(fusion.parent(), self.qt)
+        self.assertFalse(ownedByPython(fusion))
+
+        editor = PlainTextEdit()
+        self.addCleanup(editor.deleteLater)
+        qt_version = getattr(fluent_style_sheet, 'QT_VERSION', (0, 0, 0))
+        if sys.platform == 'win32' and qt_version >= (6, 8, 0):
+            vista = theme._SHARED_FACTORY_STYLES.get('windowsvista')
+            self.assertIsNotNone(vista)
+            self.assertTrue(isValid(vista))
+            self.assertIs(vista.parent(), self.qt)
+            self.assertFalse(ownedByPython(vista))

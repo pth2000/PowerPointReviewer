@@ -115,7 +115,7 @@ class SlidePreviewTask(QRunnable):
                         # 打开大文稿期间可能已经换页，直接处理最后选择的页面。
                         key = self.requests.take(wait=False) or key
                         if document_key(key) != source_key:
-                            self.requests.request(key)
+                            self.requests.retry(key)
                             continue
                     self.signals.phase.emit(key, 'rendering')
                     image = QImage(str(reader.export(key[3])))

@@ -89,7 +89,8 @@ class ProjectSession:
             text = spoken_text(self.notes[page], comments_enabled).strip()
             if self.mark and text.endswith(self.mark):
                 text = text[:-len(self.mark)]
-            notes_list.extend({'page': page, 'text': part.strip()} for part in text.split(self.mark))
+            parts = text.split(self.mark) if self.mark else [text]
+            notes_list.extend({'page': page, 'text': part.strip()} for part in parts)
         self.script_comments_enabled = bool(comments_enabled)
         self.notes_list = notes_list
 

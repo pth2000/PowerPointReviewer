@@ -12,6 +12,7 @@ from pathlib import Path
 
 from app import paths
 from app.audio import processing as audio_processing
+from app.audio import segments as segment_audio
 from app.audio import sentence_cache
 from app.audio.captions import CONTINUOUS_MODE, SENTENCE_MODE, split_sentences, write_captions
 from app.audio.concurrency import (
@@ -349,11 +350,6 @@ class TTSEngine:
             if mode == 'qwentts':
                 self._engine_settings[mode]['voice'] = str(name).strip()
 
-    def get_selected_voice_index(self):
-        """返回当前引擎保存的音色索引。"""
-        mode = self.get_mode()
-        return self._voice_index_map.get(mode, 0)
-
     def resolve_voice_index(self, voices: list[str]) -> int:
         """在新音色列表中按名称恢复选择，再回退到仍有效的历史索引。"""
         if not voices:
@@ -412,7 +408,7 @@ class TTSEngine:
             # 默认关闭时沿用其他模式原来的缓存身份。
             profile['options'].pop('leading_silence_ms', None)
             profile['options'].pop('trailing_silence_ms', None)
-        return profile
+        return segment_audio.public_profile(profile)
 
     def get_output_extension(self, mode: str | None = None) -> str:
         """返回指定或当前引擎的默认输出扩展名，不含点号。"""
@@ -473,7 +469,7 @@ class TTSEngine:
 
     def build_audio_cache_key(self, text: str, generation_profile: dict | None = None) -> str:
         """根据规范化文本和生成配置计算稳定的 SHA-256 缓存键。"""
-        profile = generation_profile or self.get_generation_profile()
+        profile = segment_audio.public_profile(generation_profile or self.get_generation_profile())
         if profile.get('options', {}).get('sentence_mode') == SENTENCE_MODE:
             normalized = '\n'.join(self.normalize_text_for_cache(line)
                                    for line in text.splitlines() if line.strip())
@@ -511,12 +507,44 @@ class TTSEngine:
             profile.pop('audio_processing', None)
         return profile
 
+    def _effective_cancelled(self, kwargs):
+        cancelled = kwargs.get('cancelled')
+        if cancelled is not None:
+            return cancelled
+        if self._synthesis_session is not None:
+            return self._synthesis_session.cancelled
+        return lambda: False
+
+    def _resolve_qwen_clone_voices(self, *, model, api_key, region, workspace_id, voice_cache=None):
+        cache_key = (model, api_key, region, workspace_id)
+        session = self._synthesis_session
+
+        def fetch():
+            voice_items = qwen_clone_engine.list_voices(
+                api_key=api_key,
+                region=region,
+                page_size=100,
+                page_index=0,
+                target_model=model,
+                workspace_id=workspace_id,
+                **({'http_session': session.http()} if session else {}),
+            )
+            return [item.get('voice', '') for item in voice_items if item.get('voice', '')]
+
+        if session is not None:
+            return session.cached_value(cache_key, fetch)
+        if voice_cache is not None:
+            if cache_key not in voice_cache:
+                voice_cache[cache_key] = fetch()
+            return voice_cache[cache_key]
+        return fetch()
+
     def prepare_sentence(self, text, *, mode=None, rate=None, volume=None, voice_index=None, **kwargs):
         """生成或读取一句配音，返回缓存键、PCM 内容和命中标记。"""
         from app.audio.decode import decode_wav
 
         mode = mode or self.get_mode()
-        cancelled = kwargs.get('cancelled', lambda: False)
+        cancelled = self._effective_cancelled(kwargs)
         directory = Path(kwargs.get('sentence_cache_dir', paths.AUDIO_CACHE_DIR))
         profile = self._sentence_profile(mode, rate, volume, voice_index, kwargs)
         key = sentence_cache.cache_key(text, profile)
@@ -543,7 +571,10 @@ class TTSEngine:
         audio_processing.validate_options(1.0, leading, trailing)
         output = BytesIO()
         cues, cursor = [], 0
-        cancelled = kwargs.get('cancelled', lambda: False)
+        cancelled = self._effective_cancelled(kwargs)
+        sentence_kwargs = kwargs if self._synthesis_session is not None or '_voice_cache' in kwargs else {
+            **kwargs, '_voice_cache': {},
+        }
         with wave.open(output, 'wb') as writer:
             writer.setnchannels(1)
             writer.setsampwidth(2)
@@ -554,7 +585,7 @@ class TTSEngine:
                     raise InterruptedError('配音生成已停止')
                 try:
                     key, cached, reused = self.prepare_sentence(
-                        sentence, mode=mode, rate=rate, volume=volume, voice_index=voice_index, **kwargs)
+                        sentence, mode=mode, rate=rate, volume=volume, voice_index=voice_index, **sentence_kwargs)
                 except InterruptedError:
                     raise
                 except Exception as exc:
@@ -593,6 +624,7 @@ class TTSEngine:
             self._synthesize_file_by_mode(mode, text, path, rate, volume, voice_index, **kwargs)
             return
 
+        cancelled = self._effective_cancelled(kwargs)
         target = Path(path)
         if mode == 'edge':
             from app.audio.decode import decode_edge_wav
@@ -601,11 +633,15 @@ class TTSEngine:
             with tempfile.TemporaryDirectory(prefix='ppt-edge-audio-') as folder:
                 source = Path(folder) / 'source.mp3'
                 self._synthesize_file_by_mode(mode, text, str(source), rate, volume, voice_index, **kwargs)
-                content = decode_edge_wav(source)
+                check_cancelled(cancelled)
+                content = decode_edge_wav(source, cancelled=cancelled)
         else:
             self._synthesize_file_by_mode(mode, text, path, rate, volume, voice_index, **kwargs)
+            check_cancelled(cancelled)
             content = target.read_bytes()
+        check_cancelled(cancelled)
         content = audio_processing.process_wav(content, leading_silence_ms=leading, trailing_silence_ms=trailing)
+        check_cancelled(cancelled)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
 
@@ -630,7 +666,7 @@ class TTSEngine:
         r_voice = voice_index if voice_index is not None else self._voice_index_map.get(mode, 0)
 
         session = self._synthesis_session
-        cancelled = kwargs.get('cancelled', session.cancelled if session else lambda: False)
+        cancelled = self._effective_cancelled(kwargs)
         gate = session.gate if session else self._request_gate(mode)
         last_error = None
         for attempt in range(retry_times + 1):
@@ -667,7 +703,14 @@ class TTSEngine:
             locale = str(kwargs.get('locale', settings.get(
                 'locale', edge_tts_engine.DEFAULT_LOCALE)))
             voices = edge_tts_engine.voices_for_locale(locale)
-            idx = int(r_voice) if voice_index is not None else self.resolve_voice_index(voices)
+            if voice_index is not None:
+                idx = int(r_voice)
+            else:
+                saved_name = self._voice_name_map.get(f'edge:{locale}', '').strip()
+                if saved_name and saved_name in voices:
+                    idx = voices.index(saved_name)
+                else:
+                    idx = int(r_voice) if 0 <= int(r_voice) < len(voices) else 0
             edge_tts_engine.save(
                 text, path,
                 voice=voices[idx] if 0 <= idx < len(voices) else '',
@@ -676,12 +719,23 @@ class TTSEngine:
                 pitch=kwargs.get('pitch', settings.get('pitch', 0)),
             )
         elif mode == 'bailian':
+            model = str(kwargs.get('model', settings.get('model', 'cosyvoice-v3-flash')))
+            voices = bailian.MODEL_VOICES.get(model, bailian.VOICES)
+            if voice_index is not None:
+                idx = int(r_voice)
+            else:
+                saved_name = self._voice_name_map.get(f'bailian:{model}', '').strip()
+                if saved_name and saved_name in voices:
+                    idx = voices.index(saved_name)
+                else:
+                    idx = int(r_voice) if 0 <= int(r_voice) < len(voices) else 0
             bailian.save(
                 text, path,
-                voice_index=r_voice,
+                voices=voices,
+                voice_index=idx,
                 rate=r_rate, volume=r_volume,
                 pitch=kwargs.get('pitch', settings.get('pitch', 1.0)),
-                model=kwargs.get('model', settings.get('model', 'cosyvoice-v3-flash')),
+                model=model,
                 api_key=kwargs.get('api_key', settings.get('api_key', '')),
                 ws_url=kwargs.get('ws_url', settings.get(
                     'ws_url', 'wss://dashscope.aliyuncs.com/api-ws/v1/inference')),
@@ -702,9 +756,41 @@ class TTSEngine:
                 trailing_silence_ms=0,
             )
         elif mode == 'qwen_clone':
-            selected_voice = str(settings.get('voice', '')).strip()
+            model = str(
+                kwargs.get('model')
+                or settings.get('model')
+                or self.option_default('qwen_clone', 'model')
+            )
+            raw_api_key = kwargs['api_key'] if kwargs.get('api_key') is not None else settings.get('api_key', '')
+            raw_region = kwargs['region'] if kwargs.get('region') is not None else settings.get('region', 'cn-beijing')
+            raw_workspace = (
+                kwargs['workspace_id']
+                if kwargs.get('workspace_id') is not None
+                else settings.get('workspace_id', '')
+            )
+            raw_voice = kwargs['voice'] if kwargs.get('voice') is not None else settings.get('voice', '')
+            raw_language = (
+                kwargs['language_type']
+                if kwargs.get('language_type') is not None
+                else settings.get('language_type', 'Chinese')
+            )
+            raw_instructions = (
+                kwargs['instructions']
+                if kwargs.get('instructions') is not None
+                else settings.get('instructions', '')
+            )
+            api_key = str(raw_api_key or '')
+            region = str(raw_region or 'cn-beijing')
+            workspace_id = str(raw_workspace or '')
+            selected_voice = str(raw_voice or '').strip()
             if not selected_voice:
-                voices = self.get_voices_list()
+                voices = self._resolve_qwen_clone_voices(
+                    model=model,
+                    api_key=api_key,
+                    region=region,
+                    workspace_id=workspace_id,
+                    voice_cache=kwargs.get('_voice_cache'),
+                )
                 if voices:
                     idx = max(0, min(int(r_voice), len(voices) - 1))
                     selected_voice = voices[idx]
@@ -712,16 +798,13 @@ class TTSEngine:
             qwen_clone_engine.save(
                 text,
                 path,
-                model=str(kwargs.get('model')
-                          or settings.get('model')
-                          or self.option_default('qwen_clone', 'model')),
+                model=model,
                 voice=selected_voice,
-                language_type=str(kwargs.get('language_type', settings.get('language_type', 'Chinese'))),
-                instructions=str(kwargs.get('instructions', settings.get('instructions', ''))),
-                optimize_instructions=bool(kwargs.get('optimize_instructions', settings.get('optimize_instructions', False))),
-                api_key=str(kwargs.get('api_key', settings.get('api_key', ''))),
-                region=str(kwargs.get('region', settings.get('region', 'cn-beijing'))),
-                workspace_id=str(kwargs.get('workspace_id', settings.get('workspace_id', ''))),
+                language_type=str(raw_language or 'Chinese'),
+                instructions=str(raw_instructions or ''),
+                api_key=api_key,
+                region=region,
+                workspace_id=workspace_id,
                 rate=kwargs.get('rate', r_rate if r_rate is not None else 1.0),
                 volume=kwargs.get('volume', r_volume if r_volume is not None else 50),
                 pitch=kwargs.get('pitch', settings.get('pitch', 1.0)),

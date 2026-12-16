@@ -110,7 +110,7 @@ def post_stream(
                 verify=verify,
                 trust_env=False,
                 timeout=limits,
-                follow_redirects=True,
+                follow_redirects=False,
             ) as client:
                 async with client.stream('POST', url, headers=headers, json=payload) as response:
                     status = response.status_code
@@ -164,7 +164,7 @@ def get_json(
                 verify=verify,
                 trust_env=False,
                 timeout=limits,
-                follow_redirects=True,
+                follow_redirects=False,
             ) as client:
                 resp = await client.get(url, headers=headers)
                 return HTTPResponse(resp.status_code, resp.text)

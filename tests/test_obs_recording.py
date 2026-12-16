@@ -336,6 +336,8 @@ class ObsTests(QtTestCase):
         runtime = ObsRuntime(Path('obs64.exe'), self.root, VideoRecordingOptions(), lambda: False)
         runtime.process = Mock(pid=123)
         runtime.process.poll.return_value = None
+        runtime.process.wait.side_effect = lambda **_kwargs: (
+            setattr(runtime.process.poll, 'return_value', 0) or 0)
         def windows(callback, argument):
             for hwnd in range(1, 8):
                 callback(hwnd, argument)
@@ -380,12 +382,108 @@ class ObsTests(QtTestCase):
         runtime.process.poll.return_value = None
         runtime.process.wait.side_effect = [subprocess.TimeoutExpired('obs', 15), 1]
         runtime.process.terminate.side_effect = lambda: setattr(runtime.process.poll, 'return_value', 1)
-        with patch('win32gui.EnumWindows'), self.assertLogs('app.video.obs_runtime', level='WARNING'):
+
+        def enum_windows(callback, _param):
+            callback(9001, None)
+
+        with patch('win32gui.EnumWindows', side_effect=enum_windows), \
+             patch('win32process.GetWindowThreadProcessId', return_value=(1, 123)), \
+             patch('win32gui.GetClassName', return_value='Qt663QWindowIcon'), \
+             patch('win32gui.GetWindowText', return_value='OBS 30.2.3 - Profile'), \
+             patch('win32gui.PostMessage') as post_msg, \
+             self.assertLogs('app.video.obs_runtime', level='WARNING'):
             with self.assertRaisesRegex(RuntimeError, '未正常退出'):
                 runtime.close()
+        post_msg.assert_called_once_with(9001, 0x0010, 0, 0)
+        self.assertEqual([call.kwargs.get('timeout') for call in runtime.process.wait.call_args_list], [15, 5])
         runtime.process.terminate.assert_called_once()
         self.assertTrue(runtime.forced_shutdown)
         self.assertEqual(runtime.exit_code, 1)
+
+    def test_stop_process_without_obs_window_terminates_immediately(self):
+        runtime = ObsRuntime(Path('obs64.exe'), self.root, VideoRecordingOptions(), lambda: False)
+        runtime.process = Mock(pid=321)
+        runtime.process.poll.return_value = None
+        runtime.process.wait.return_value = 1
+        runtime.process.terminate.side_effect = lambda: setattr(runtime.process.poll, 'return_value', 1)
+        with patch('win32gui.EnumWindows'), self.assertLogs('app.video.obs_runtime', level='WARNING'):
+            with self.assertRaisesRegex(RuntimeError, '未正常退出'):
+                runtime.close()
+        self.assertEqual([call.kwargs.get('timeout') for call in runtime.process.wait.call_args_list], [5])
+        runtime.process.terminate.assert_called_once()
+        self.assertTrue(runtime.forced_shutdown)
+
+    def test_close_forces_kill_after_terminate_timeout_and_removes_ws_config_when_alive(self):
+        from app.video import obs_runtime as obs_runtime_mod
+
+        runtime = ObsRuntime(self.fake_install(), self.root / 'work', VideoRecordingOptions(), lambda: False)
+        runtime._prepare_runtime()
+        ws_config = runtime.runtime / 'config/obs-studio/plugin_config/obs-websocket/config.json'
+        ws_config.parent.mkdir(parents=True, exist_ok=True)
+        ws_config.write_text('{"server_password": "secret"}', encoding='utf-8')
+        runtime.process = Mock(pid=456)
+        runtime.process.poll.return_value = None
+        runtime.process.wait.side_effect = [
+            subprocess.TimeoutExpired('obs', 5),
+            subprocess.TimeoutExpired('obs', 5),
+        ]
+        try:
+            with patch('win32gui.EnumWindows'), self.assertLogs('app.video.obs_runtime', level='WARNING'):
+                with self.assertRaisesRegex(RuntimeError, '未正常退出'):
+                    runtime.close()
+            runtime.process.terminate.assert_called_once()
+            runtime.process.kill.assert_called_once()
+            self.assertTrue(runtime.forced_shutdown)
+            self.assertFalse(ws_config.exists())
+            self.assertIsNotNone(runtime.lock)
+            self.assertTrue(any(lock is runtime.lock for _, lock in obs_runtime_mod._RETAINED_LOCKS))
+            # 滞留进程随后退出后，_prune_retained_locks 应解锁并回收滞留锁。
+            runtime.process.poll.return_value = 0
+            obs_runtime_mod._prune_retained_locks()
+            self.assertFalse(any(lock is runtime.lock for _, lock in obs_runtime_mod._RETAINED_LOCKS))
+            self.assertFalse(runtime.runtime.with_suffix('.lock').exists())
+        finally:
+            if runtime.lock is not None:
+                runtime.lock.unlock()
+                runtime.lock = None
+            obs_runtime_mod._prune_retained_locks()
+
+    def test_close_unlocks_lock_even_when_config_cleanup_raises_oserror(self):
+        runtime = ObsRuntime(self.fake_install(), self.root / 'work', VideoRecordingOptions(), lambda: False)
+        runtime._prepare_runtime()
+        runtime.process = Mock(pid=789)
+        runtime.process.poll.return_value = 0
+        with patch.object(runtime, '_remove_directory', side_effect=OSError('file busy')), \
+             self.assertLogs('app.video.obs_runtime', level='WARNING'):
+            runtime.close()
+        self.assertIsNone(runtime.lock)
+        self.assertFalse(runtime.runtime.with_suffix('.lock').exists())
+
+    def test_encoder_probe_releases_dll_directory_lock_before_communicate(self):
+        from app.video import obs_runtime as obs_runtime_mod
+
+        executable = self.fake_install()
+        probe = executable.parent / 'obs-nvenc-test.exe'
+        probe.write_bytes(b'probe')
+        observed = {}
+
+        def fake_communicate(timeout=None):
+            observed['timeout'] = timeout
+            observed['lock_held'] = obs_runtime_mod._DLL_DIRECTORY_LOCK.locked()
+            return (b'[general]\nnvenc_supported=true\n[h264]\ncodec_supported=1\nmax_width=4096\nmax_height=4096\n',
+                    b'')
+
+        fake_proc = Mock(returncode=0)
+        fake_proc.communicate.side_effect = fake_communicate
+        dll_calls = []
+        with patch.object(obs_runtime_mod.sys, 'frozen', True, create=True), \
+             patch('win32api.GetDllDirectory', return_value='C:/app/_internal'), \
+             patch('win32api.SetDllDirectory', side_effect=dll_calls.append), \
+             patch('subprocess.Popen', return_value=fake_proc):
+            encoder = obs_runtime_mod._encoder(executable, VideoRecordingOptions())
+        self.assertEqual(encoder, 'nvenc')
+        self.assertEqual(observed, {'timeout': 8, 'lock_held': False})
+        self.assertEqual(dll_calls, [None, 'C:/app/_internal'])
 
     def test_diagnostic_history_is_bounded_and_normal_exit_is_recorded(self):
         executable = self.fake_install()
@@ -453,6 +551,8 @@ class ObsTests(QtTestCase):
         runtime = ObsRuntime(Path('obs64.exe'), self.root, VideoRecordingOptions(), lambda: False)
         runtime.process = Mock(pid=123)
         runtime.process.poll.return_value = None
+        runtime.process.wait.side_effect = lambda **_kwargs: (
+            setattr(runtime.process.poll, 'return_value', 0) or 0)
         with patch('win32gui.EnumWindows', side_effect=lambda callback, arg: callback(1, arg)), \
                 patch('win32process.GetWindowThreadProcessId', return_value=(1, 123)), \
                 patch('win32gui.GetClassName', return_value='Qt683QWindowIcon'), \

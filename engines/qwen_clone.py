@@ -204,7 +204,7 @@ def _parse_voice_list(payload: Any) -> list[dict[str, str]]:
 
 def list_voices(*, api_key: str = '', region: str = 'cn-beijing', page_size: int = 100,
                 page_index: int = 0, target_model: str = '',
-                workspace_id: str = '') -> list[dict[str, str]]:
+                workspace_id: str = '', http_session=None) -> list[dict[str, str]]:
     """分页查询指定地域下当前账户创建的复刻音色。
 
     两个系列的音色分别登记在各自的注册服务中，因此按 target_model 决定查询哪一边。
@@ -239,10 +239,11 @@ def list_voices(*, api_key: str = '', region: str = 'cn-beijing', page_size: int
         'Content-Type': 'application/json',
     }
 
+    client = http_session if http_session is not None else requests
     # 该方法可能由设置页同步调用，连接与读取超时需保持较短以限制界面冻结时间。
-    resp = requests.post(url, json=payload, headers=headers, timeout=(5, 15))
+    resp = client.post(url, json=payload, headers=headers, timeout=(5, 15))
     if resp.status_code != 200:
-        raise RuntimeError(_describe_http_error(resp))
+        raise SynthesisHttpError(_describe_http_error(resp), resp)
 
     try:
         data = resp.json()
@@ -517,7 +518,6 @@ def save(text: str,
          voice: str = '',
          language_type: str = 'Chinese',
          instructions: str = '',
-         optimize_instructions: bool = False,
          api_key: str = '',
          region: str = 'cn-beijing',
          workspace_id: str = '',

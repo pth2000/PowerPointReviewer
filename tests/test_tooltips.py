@@ -89,6 +89,25 @@ class FluentToolTipTests(QtTestCase):
         label.setToolTip('新提示')
         self.assertEqual(handler._tooltip.text(), '新提示')
 
+    def test_disabled_compact_title_button_shows_single_tooltip(self):
+        from ui.compact_bar import CompactModeTitleButton
+
+        button = CompactModeTitleButton(self.window)
+        button.move(500, 10)
+        button.setEnabled(False)
+        button.setToolTip('请先导入 PPT 或讲稿后再使用悬浮控制条')
+        button.show()
+        self.qt.processEvents()
+
+        self.enter(button)
+        self.help(button)
+        QTest.qWait(350)
+
+        visible_tips = [tip for tip in self.window.findChildren(ToolTip) if tip.isVisible()]
+        self.assertEqual(len(visible_tips), 1)
+        self.assertEqual(visible_tips[0].text(), '请先导入 PPT 或讲稿后再使用悬浮控制条')
+        self.assertIsNone(self.manager._tooltip)
+
     def test_disabled_explanation_and_dynamic_text(self):
         label = self.label('关联 PPT 后可用')
         label.setEnabled(False)
@@ -256,3 +275,60 @@ class FluentToolTipTests(QtTestCase):
         QTest.keyClicks(edit, 'text')
         self.assertEqual(edit.text(), 'text')
         self.assertFalse(self.manager._tooltip.isVisible())
+
+    def test_no_global_tooltips_window_never_creates_parented_global_tooltip_or_anchor(self):
+        floating = QWidget()
+        floating._no_global_tooltips = True
+        floating.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
+        floating.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        floating.resize(240, 80)
+        child = QLabel('按钮', floating)
+        child.setGeometry(20, 20, 100, 32)
+        child.setToolTip('禁用说明')
+        child.setEnabled(False)
+        floating.show()
+        self.qt.processEvents()
+        try:
+            self.enter(child)
+            self.help(child)
+            QTest.qWait(350)
+            self.assertTrue(self.manager._tooltip is None or self.manager._tooltip.parentWidget() is not floating)
+            self.assertTrue(self.manager._anchor is None or self.manager._anchor.parentWidget() is not floating)
+            self.assertFalse(child.testAttribute(Qt.WidgetAttribute.WA_NativeWindow))
+            self.assertEqual(child.internalWinId(), 0)
+        finally:
+            floating.close()
+            floating.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    def test_region_tooltip_updates_anchor_before_tooltip_change_repositions_it(self):
+        from PySide6.QtCore import QRectF
+
+        from ui.playback_overview import _RegionToolTipFilter
+
+        host = QWidget(self.window)
+        host.setGeometry(40, 40, 400, 80)
+        flt = _RegionToolTipFilter(host)
+        host.installEventFilter(flt)
+        host.show()
+        self.qt.processEvents()
+
+        rect_a = QRectF(10, 20, 60, 22)
+        rect_b = QRectF(200, 20, 60, 22)
+        flt.set_region('第 1 页', rect_a)
+        flt.showToolTip()
+        self.assertTrue(flt._tooltip.isVisible())
+
+        anchor_geometries = []
+        orig_show = flt.showToolTip
+
+        def spy_show():
+            anchor_geometries.append(flt._anchor.geometry())
+            return orig_show()
+
+        flt.showToolTip = spy_show
+        flt.set_region('第 2 页', rect_b)
+        self.assertTrue(anchor_geometries)
+        for geom in anchor_geometries:
+            self.assertEqual(geom, rect_b.toAlignedRect())
+        self.assertEqual(flt._tooltip.text(), '第 2 页')

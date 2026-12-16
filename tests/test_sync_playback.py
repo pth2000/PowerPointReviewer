@@ -331,17 +331,18 @@ class SlideshowPreferenceTests(SyncPlaybackFixture):
         restored.load_from({'scroll_enabled': True})
         for key in keys:
             with self.subTest(key=key):
-                self.assertTrue(restored.get(key))
+                default = AppSettings.DEFAULTS[key]
+                self.assertEqual(restored.get(key), default)
                 self.ctx.config.reset_mock()
-                self.settings.slideshow_preference_switches[key].setChecked(False)
-                self.assertFalse(self.ctx.app_settings.get(key))
+                self.settings.slideshow_preference_switches[key].setChecked(not default)
+                self.assertEqual(self.ctx.app_settings.get(key), not default)
                 self.ctx.config.save_later.assert_called_once()
                 self.assertFalse(self.settings.is_dirty())
                 self.assertEqual(self.ctx.tts_engine.export_persistent_state(), before)
         roundtrip = AppSettings()
         roundtrip.load_from(self.ctx.app_settings.to_dict())
         for key in keys:
-            self.assertFalse(roundtrip.get(key))
+            self.assertEqual(roundtrip.get(key), not AppSettings.DEFAULTS[key])
 
     def test_master_import_and_mode_gate_controls_without_losing_preferences(self):
         controls = self.settings.slideshow_preference_switches

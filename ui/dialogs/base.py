@@ -3,16 +3,16 @@
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QDialog, QLayout, QVBoxLayout, QWidget
-from qfluentwidgets import PlainTextEdit, PushButton, qconfig
+from qfluentwidgets import PlainTextEdit, qconfig
 
 from ui import theme
 from ui.scrolling import configure_reading_scroll
 
 
-def show_error_details(parent, message):
+def show_error_details(parent, message, *, title='错误详情'):
     """在可滚动窗口中保留服务原始响应，便于定位失败原因。"""
     dialog = ThemedDialog(parent)
-    dialog.setWindowTitle('错误详情')
+    dialog.setWindowTitle(title)
     dialog.configure_workspace_size(680, 440, minimum=(480, 320))
     layout = QVBoxLayout(dialog)
     detail = PlainTextEdit(dialog)
@@ -20,9 +20,6 @@ def show_error_details(parent, message):
     detail.setReadOnly(True)
     detail.setPlainText(message)
     layout.addWidget(detail)
-    close_button = PushButton('关闭', dialog)
-    close_button.clicked.connect(dialog.accept)
-    layout.addWidget(close_button, alignment=Qt.AlignmentFlag.AlignRight)
     dialog.exec()
     dialog.deleteLater()
 

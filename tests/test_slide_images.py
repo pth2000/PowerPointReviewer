@@ -9,10 +9,10 @@ from unittest.mock import Mock, patch
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
+from app.presentation.com import com_apartment
 from app.presentation.images import (
     SlideRenderCancelled,
     SlideSourceChanged,
-    _com_apartment,
     export_slide_images,
     open_slide_images,
 )
@@ -303,25 +303,25 @@ class ComApartmentTests(unittest.TestCase):
     def test_nested_initialization_only_releases_its_own_reference(self):
         ole32 = Mock()
         ole32.CoInitializeEx.return_value = 1  # S_FALSE：线程已有 COM 初始化。
-        with patch('app.presentation.images.ctypes.WinDLL', return_value=ole32):
-            with _com_apartment():
+        with patch('app.presentation.com.ctypes.WinDLL', return_value=ole32):
+            with com_apartment():
                 ole32.CoUninitialize.assert_not_called()
         ole32.CoUninitialize.assert_called_once()
 
     def test_existing_different_apartment_is_not_uninitialized(self):
         ole32 = Mock()
         ole32.CoInitializeEx.return_value = -2147417850
-        with patch('app.presentation.images.ctypes.WinDLL', return_value=ole32):
-            with _com_apartment():
+        with patch('app.presentation.com.ctypes.WinDLL', return_value=ole32):
+            with com_apartment():
                 pass
         ole32.CoUninitialize.assert_not_called()
 
     def test_initialization_failure_is_reported_without_cleanup(self):
         ole32 = Mock()
         ole32.CoInitializeEx.return_value = -2147024882
-        with patch('app.presentation.images.ctypes.WinDLL', return_value=ole32):
+        with patch('app.presentation.com.ctypes.WinDLL', return_value=ole32):
             with self.assertRaisesRegex(OSError, '无法初始化'):
-                with _com_apartment():
+                with com_apartment():
                     self.fail('初始化失败后不应继续操作文稿')
         ole32.CoUninitialize.assert_not_called()
 

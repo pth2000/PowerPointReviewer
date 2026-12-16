@@ -649,6 +649,88 @@ class ShutdownTests(QtTestCase):
             root.close()
         self.assertTrue(root.isVisible())
 
+    def test_window_close_watches_late_worker_and_resumes_monitor_on_veto(self):
+        engine = TTSEngine()
+        engine.set_mode('edge')
+        ctx = NS(version='1.6.3', updated_to='', tts_engine=engine, app_settings=AppSettings(), project=ProjectSession(),
+                 config=Mock(), playback_bus=PlaybackBus(), hotkeys=Mock(), slideshow_watcher=Mock())
+        with patch('app.paths.ensure_runtime_dirs'), \
+             patch.object(engine, 'get_voices_list', return_value=['zh-CN-XiaoxiaoNeural']), \
+             patch('ui.theme.available_fonts', return_value=(('', theme.DEFAULT_FONT_LABEL),)):
+            root = Window(ctx)
+        release1, started1 = threading.Event(), threading.Event()
+        release2, started2 = threading.Event(), threading.Event()
+        interrupted2 = []
+
+        class Worker(QThread):
+            def __init__(self, parent, started_ev, release_ev, record_interrupt=None):
+                super().__init__(parent)
+                self._started = started_ev
+                self._release = release_ev
+                self._record = record_interrupt
+
+            def run(self):
+                self._started.set()
+                self._release.wait(3)
+                if self._record is not None:
+                    self._record.append(self.isInterruptionRequested())
+
+        worker1 = Worker(root, started1, release1)
+        worker2 = Worker(root, started2, release2, interrupted2)
+
+        def cleanup():
+            release1.set()
+            release2.set()
+            worker1.wait(3000)
+            worker2.wait(3000)
+            root.ppt_r.presentation_monitor.shutdown()
+            root.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+        self.addCleanup(cleanup)
+        root.ppt_r.project.notes = {1: '第一页'}
+        monitor = root.ppt_r.presentation_monitor
+        monitor.path = Path('deck.pptx')
+        monitor._pending = True
+        self.assertTrue(monitor.can_check())
+        monitor.timer.start()
+
+        worker1.start()
+        self.assertTrue(started1.wait(1))
+        with patch('app.window.InfoBar.warning'):
+            root.close()
+        self.assertTrue(root._waiting_to_close)
+        self.assertFalse(monitor.timer.isActive())
+        self.assertFalse(monitor.can_check())
+
+        # 在 worker1 结束前启动新的子线程 worker2，退出重入必须接管并中断 worker2。
+        worker2.start()
+        self.assertTrue(started2.wait(1))
+        release1.set()
+        loop1 = QEventLoop()
+        worker1.finished.connect(loop1.quit)
+        QTimer.singleShot(3000, loop1.quit)
+        loop1.exec()
+        self.qt.processEvents()
+        self.assertTrue(root._waiting_to_close)
+        self.assertIn(worker2, root._closing_workers)
+
+        # 关闭确认被取消后，文件监听应恢复并补一次待检查探测，而非永久停摆。
+        with patch.object(monitor, 'poll') as resumed_poll, \
+             patch.object(root.setting_interface, 'prompt_unsaved_changes', return_value=False):
+            release2.set()
+            loop2 = QEventLoop()
+            worker2.finished.connect(loop2.quit)
+            QTimer.singleShot(3000, loop2.quit)
+            loop2.exec()
+            self.qt.processEvents()
+        self.assertEqual(interrupted2, [True])
+        self.assertFalse(root._waiting_to_close)
+        self.assertTrue(root.isVisible())
+        self.assertFalse(monitor._closing)
+        self.assertTrue(monitor.can_check())
+        resumed_poll.assert_called_once()
+
 
 if __name__ == '__main__':
     unittest.main()

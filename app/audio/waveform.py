@@ -6,10 +6,7 @@ from array import array
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QEventLoop, QTimer, QUrl
-from PySide6.QtMultimedia import QAudioDecoder, QAudioFormat
-from shiboken6 import delete
-
+from app.audio.decode import decode_pcm
 from app.audio.processing import SILENCE_THRESHOLD
 
 
@@ -23,6 +20,8 @@ class WaveformData:
 
 class _Envelope:
     def __init__(self, rate, channels, cancelled, limit=2048):
+        if rate <= 0 or channels <= 0:
+            raise ValueError('音频格式无效。')
         self.rate, self.channels = rate, channels
         self.cancelled, self.limit = cancelled, limit
         self.peaks = []
@@ -84,7 +83,7 @@ def read_waveform(source, cancelled=lambda: False):
         reader = None
     if reader is not None:
         with reader:
-            if reader.getsampwidth() == 2 and reader.getnchannels() in (1, 2):
+            if reader.getsampwidth() == 2 and reader.getnchannels() in (1, 2) and reader.getframerate() > 0:
                 result = _Envelope(reader.getframerate(), reader.getnchannels(), cancelled)
                 while chunk := reader.readframes(16384):
                     result.feed(chunk)
@@ -95,55 +94,18 @@ def read_waveform(source, cancelled=lambda: False):
 
 
 def _decode_waveform(source, cancelled):
-    decoder = QAudioDecoder()
-    audio_format = QAudioFormat()
-    audio_format.setSampleRate(24000)
-    audio_format.setChannelCount(2)
-    audio_format.setSampleFormat(QAudioFormat.SampleFormat.Int16)
-    decoder.setAudioFormat(audio_format)
     result = _Envelope(24000, 2, cancelled)
-    loop, timeout, poll = QEventLoop(), QTimer(), QTimer()
-    timeout.setSingleShot(True)
-    errors, completed = [], []
-
-    def fail(message):
-        errors.append(message)
-        loop.quit()
-
-    def receive():
-        try:
-            buffer = decoder.read()
-            if not buffer.isValid() or buffer.format() != audio_format:
-                raise ValueError('无法读取音频采样。')
-            result.feed(bytes(buffer.constData()))
-        except Exception as exc:
-            fail(str(exc))
-
-    def finish():
-        completed.append(True)
-        loop.quit()
-
-    decoder.bufferReady.connect(receive)
-    decoder.finished.connect(finish)
-    decoder.error.connect(lambda _code: fail(decoder.errorString()))
-    timeout.timeout.connect(lambda: fail('波形读取超时。'))
-    poll.timeout.connect(lambda: loop.quit() if cancelled() else None)
-    try:
-        if cancelled():
-            raise InterruptedError('已取消波形读取')
-        decoder.setSource(QUrl.fromLocalFile(str(source.resolve())))
-        timeout.start(30000)
-        poll.start(50)
-        decoder.start()
-        if not errors and not completed and not cancelled():
-            loop.exec()
-    finally:
-        timeout.stop()
-        poll.stop()
-        decoder.stop()
-        delete(decoder)
-    if cancelled():
-        raise InterruptedError('已取消波形读取')
-    if errors or not completed:
-        raise RuntimeError(errors[0] if errors else '无法读取音频波形。')
+    decode_pcm(
+        source,
+        sample_rate=24000,
+        channels=2,
+        on_chunk=result.feed,
+        timeout_ms=30000,
+        timeout_message='波形读取超时。',
+        cancelled=cancelled,
+        poll_interval_ms=50,
+        invalid_message='无法读取音频采样。',
+        incomplete_message='无法读取音频波形。',
+        cancelled_message='已取消波形读取',
+    )
     return result.finish()

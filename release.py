@@ -90,10 +90,19 @@ def gitee(method: str, path: str, token: str = '', params: dict = None,
             params['access_token'] = token
         else:
             data['access_token'] = token
-    response = requests.request(method, GITEE_API + path, params=params,
-                                data=data or None, files=files, timeout=timeout)
+    try:
+        response = requests.request(method, GITEE_API + path, params=params,
+                                    data=data or None, files=files, timeout=timeout)
+    except requests.RequestException as exc:
+        detail = str(exc)
+        if token:
+            detail = detail.replace(token, '***')
+        raise RuntimeError(f'Gitee {method} {path} 请求失败：{detail}') from None
     if response.status_code >= 400:
-        raise RuntimeError(f'Gitee {method} {path} 返回 {response.status_code}：{response.text[:200]}')
+        detail = response.text[:200]
+        if token:
+            detail = detail.replace(token, '***')
+        raise RuntimeError(f'Gitee {method} {path} 返回 {response.status_code}：{detail}')
     return response.json() if response.content else None
 
 
@@ -186,13 +195,13 @@ def gitee_payload(version: str, required: bool = True) -> tuple[list, bytes]:
 
 
 def collect_problems(version: str, tag: str, notes: Path, allow_dirty: bool = False,
-                     need_tokens: bool = True, skip_gitee: bool = False) -> list:
+                     need_tokens: bool = True, skip_gitee: bool = False,
+                     skip_github: bool = False) -> list:
     """返回发布前检查发现的问题，空列表表示可以发布。"""
     problems = []
     branch = git('rev-parse', '--abbrev-ref', 'HEAD')
-    args = argparse.Namespace(allow_dirty=allow_dirty, dry_run=not need_tokens, skip_gitee=skip_gitee)
 
-    if not args.allow_dirty and git('status', '--porcelain'):
+    if not allow_dirty and git('status', '--porcelain'):
         problems.append('工作区有未提交的改动，提交后再发布，或使用 --allow-dirty')
 
     try:
@@ -208,54 +217,55 @@ def collect_problems(version: str, tag: str, notes: Path, allow_dirty: bool = Fa
     if not git('ls-remote', 'origin', f'refs/tags/{tag}'):
         problems.append(f'标签 {tag} 未推送到 origin，请执行：git push origin {branch} --tags')
 
-    try:
-        github_commit = github_tag_commit(tag)
-    except Exception as e:
-        github_commit = ''
-        print(f'[检查] GitHub 标签查询失败：{e}')
-    if not github_commit:
-        problems.append(f'GitHub 上还没有标签 {tag}。等待镜像同步完成，或直接推送到 GitHub')
-    elif github_commit != head:
-        problems.append(f'GitHub 上的标签 {tag} 指向其它提交，发行版会挂在错误的版本上')
+    if not skip_github:
+        try:
+            github_commit = github_tag_commit(tag)
+        except Exception as e:
+            github_commit = ''
+            print(f'[检查] GitHub 标签查询失败：{e}')
+        if not github_commit:
+            problems.append(f'GitHub 上还没有标签 {tag}。等待镜像同步完成，或直接推送到 GitHub')
+        elif github_commit != head:
+            problems.append(f'GitHub 上的标签 {tag} 指向其它提交，发行版会挂在错误的版本上')
 
     if notes is None or not Path(notes).is_file():
         problems.append('缺少更新说明文件，使用 --notes 指定')
 
-    if not args.dry_run:
-        if not os.environ.get('GITEE_TOKEN'):
+    if need_tokens:
+        if not skip_gitee and not os.environ.get('GITEE_TOKEN'):
             problems.append('未设置环境变量 GITEE_TOKEN')
-        if not os.environ.get('GITHUB_TOKEN'):
+        if not skip_github and not os.environ.get('GITHUB_TOKEN'):
             problems.append('未设置环境变量 GITHUB_TOKEN')
 
-    built, feed_bytes = [], b''
     if not skip_gitee:
+        built, feed_bytes = [], b''
         try:
             built, feed_bytes = gitee_payload(version, required=False)
         except (RuntimeError, ValueError, KeyError) as e:
             problems.append(str(e))
-    if built:
-        try:
-            planned = sum(path.stat().st_size for path in built) + len(feed_bytes)
-            usage = gitee_usage(os.environ.get('GITEE_TOKEN', ''))
-            if usage + planned > TOTAL_LIMIT:
-                problems.append(
-                    f'Gitee 附件已占用 {human(usage)}，本次还需 {human(planned)}，将超过 {human(TOTAL_LIMIT)} 上限。'
-                    f'先执行：python release.py --prune')
-            elif usage + planned > TOTAL_LIMIT * 0.9:
-                print(f'[配额] 发布后 Gitee 附件约占 {human(usage + planned)} / {human(TOTAL_LIMIT)}，'
-                      f'建议随后执行：python release.py --prune')
-        except Exception as e:
-            print(f'[配额] 预估失败，跳过检查：{e}')
+        if built:
+            try:
+                planned = sum(path.stat().st_size for path in built) + len(feed_bytes)
+                usage = gitee_usage(os.environ.get('GITEE_TOKEN', ''))
+                if usage + planned > TOTAL_LIMIT:
+                    problems.append(
+                        f'Gitee 附件已占用 {human(usage)}，本次还需 {human(planned)}，将超过 {human(TOTAL_LIMIT)} 上限。'
+                        f'先执行：python release.py --prune')
+                elif usage + planned > TOTAL_LIMIT * 0.9:
+                    print(f'[配额] 发布后 Gitee 附件约占 {human(usage + planned)} / {human(TOTAL_LIMIT)}，'
+                          f'建议随后执行：python release.py --prune')
+            except Exception as e:
+                print(f'[配额] 预估失败，跳过检查：{e}')
 
-    setup = RELEASES_DIR / SETUP_NAME
-    if setup.is_file() and setup.stat().st_size > FILE_LIMIT:
-        problems.append(f'{SETUP_NAME} 为 {human(setup.stat().st_size)}，超过 Gitee 单文件上限')
+        for path in artifacts(version, required=False):
+            if path.stat().st_size > FILE_LIMIT:
+                problems.append(f'{path.name} 为 {human(path.stat().st_size)}，超过 Gitee 单文件上限')
 
-    token = os.environ.get('GITEE_TOKEN', '')
-    if not getattr(args, 'skip_gitee', False) and (token or args.dry_run):
-        existing = [r for r in gitee_releases(token) if r.get('tag_name') == tag]
-        if existing:
-            problems.append(f'Gitee 上已存在 {tag} 的发行版，请先在网页删除')
+        token = os.environ.get('GITEE_TOKEN', '')
+        if token or not need_tokens:
+            existing = [r for r in gitee_releases(token) if r.get('tag_name') == tag]
+            if existing:
+                problems.append(f'Gitee 上已存在 {tag} 的发行版，请先在网页删除')
 
     return problems
 
@@ -263,7 +273,8 @@ def collect_problems(version: str, tag: str, notes: Path, allow_dirty: bool = Fa
 def preflight(version: str, tag: str, notes: Path, args) -> str:
     """检查发布前提，未通过时终止，返回当前分支名。"""
     problems = collect_problems(version, tag, notes, args.allow_dirty, not args.dry_run,
-                                getattr(args, 'skip_gitee', False))
+                                getattr(args, 'skip_gitee', False),
+                                getattr(args, 'skip_github', False))
     if problems:
         print('发布前检查未通过：')
         for item in problems:
@@ -286,6 +297,10 @@ def publish_gitee(version: str, tag: str, notes_text: str, branch: str, dry_run:
         if not files:
             print('        产物尚未构建，正式发布时会上传安装器、便携包、更新包与更新索引')
         return
+
+    oversized = [f'{path.name}（{human(path.stat().st_size)}）' for path in files if path.stat().st_size > FILE_LIMIT]
+    if oversized:
+        raise RuntimeError(f'以下产物超过 Gitee 单文件上限（{human(FILE_LIMIT)}）：{"、".join(oversized)}')
 
     release = gitee_create_release(tag, f'{PACK_ID} {tag}', notes_text, branch, token)
     for path in files:
@@ -335,36 +350,37 @@ def publish_github(version: str, tag: str, dry_run: bool):
     print('[GitHub] 完成')
 
 
-def verify(version: str, tag: str):
+def verify(version: str, tag: str, *, skip_gitee: bool = False, skip_github: bool = False):
     """确认客户端能读到刚发布的更新索引。"""
+    if not skip_gitee:
+        _, feed_bytes = gitee_payload(version, required=False)
+        local = hashlib.sha256(feed_bytes).hexdigest()
+        status = '未获取到'
+        for attempt in range(3):
+            try:
+                response = requests.get(f'{GITEE_DOWNLOAD}/{FEED_NAME}', timeout=60)
+                if response.status_code == 200:
+                    same = hashlib.sha256(response.content).hexdigest() == local
+                    status = '内容一致' if same else '内容不一致'
+                    break
+                status = f'状态 {response.status_code}'
+            except Exception as e:
+                status = str(e)[:60]
+            time.sleep(5 * (attempt + 1))
+        print(f'[校验] Gitee 更新索引：{status}')
 
-    _, feed_bytes = gitee_payload(version, required=False)
-    local = hashlib.sha256(feed_bytes).hexdigest()
-    status = '未获取到'
-    for attempt in range(3):
+    if not skip_github:
+        names = []
         try:
-            response = requests.get(f'{GITEE_DOWNLOAD}/{FEED_NAME}', timeout=60)
+            api = f'https://api.github.com/repos/{GITEE_OWNER}/{GITEE_REPO}/releases/tags/{tag}'
+            response = requests.get(api, timeout=60)
             if response.status_code == 200:
-                same = hashlib.sha256(response.content).hexdigest() == local
-                status = '内容一致' if same else '内容不一致'
-                break
-            status = f'状态 {response.status_code}'
+                names = [item['name'] for item in response.json().get('assets', [])]
         except Exception as e:
-            status = str(e)[:60]
-        time.sleep(5 * (attempt + 1))
-    print(f'[校验] Gitee 更新索引：{status}')
-
-    names = []
-    try:
-        api = f'https://api.github.com/repos/{GITEE_OWNER}/{GITEE_REPO}/releases/tags/{tag}'
-        response = requests.get(api, timeout=60)
-        if response.status_code == 200:
-            names = [item['name'] for item in response.json().get('assets', [])]
-    except Exception as e:
-        print(f'[校验] GitHub 查询失败：{e}')
-    expected = [FEED_NAME, f'{PACK_ID}-{version}-full.nupkg', SETUP_NAME, PORTABLE_NAME]
-    missing = [name for name in expected if name not in names]
-    print(f'[校验] GitHub 附件：{"完整" if names and not missing else f"缺少 {missing}"}')
+            print(f'[校验] GitHub 查询失败：{e}')
+        expected = [FEED_NAME, f'{PACK_ID}-{version}-full.nupkg', SETUP_NAME, PORTABLE_NAME]
+        missing = [name for name in expected if name not in names]
+        print(f'[校验] GitHub 附件：{"完整" if names and not missing else f"缺少 {missing}"}')
 
 
 def is_update_file(name: str) -> bool:
@@ -502,10 +518,11 @@ def main():
     else:
         publish_github(version, tag, args.dry_run)
     if not args.dry_run:
-        verify(version, tag)
+        verify(version, tag, skip_gitee=args.skip_gitee, skip_github=args.skip_github)
     if args.prune:
         prune_gitee(args.dry_run)
-    quota_report()
+    if not args.skip_gitee or args.prune:
+        quota_report()
     print(f'\n{tag} 发布完成')
 
 

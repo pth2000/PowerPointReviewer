@@ -1,6 +1,7 @@
 """多实例发现只读取已运行文稿，并按 COM 身份去重。"""
 
 import tempfile
+import threading
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
@@ -133,6 +134,7 @@ class RunningApplicationsTests(unittest.TestCase):
         with patch('win32com.client.GetActiveObject', return_value=app):
             self.assertEqual(list(com_apps.running_applications()),
                              [('PowerPoint.Application', 'PowerPoint', app)])
+        app._oleobj_.GetTypeInfo.assert_not_called()
 
     def test_type_library_distinguishes_identical_compatibility_names(self):
         wps = application()
@@ -162,6 +164,25 @@ class RunningApplicationsTests(unittest.TestCase):
         with patch('pythoncom.GetRunningObjectTable', side_effect=OSError()), \
              patch('win32com.client.GetActiveObject', return_value=app):
             self.assertEqual(len(list(com_apps.running_applications())), 1)
+
+    def test_com_apartment_pairs_initialize_and_uninitialize_and_skips_nested_ensure(self):
+        events = []
+        ole32 = Mock()
+        ole32.CoInitializeEx.side_effect = lambda *_args: events.append('init') or 0
+        ole32.CoUninitialize.side_effect = lambda: events.append('uninit')
+
+        def run_worker():
+            with patch('app.presentation.com.ctypes.WinDLL', return_value=ole32), \
+                 patch('pythoncom.CoInitialize', side_effect=AssertionError('should not re-init')):
+                with com_apps.com_apartment() as ok:
+                    events.append(('ok', ok))
+                    events.append(('nested', com_apps.ensure_com()))
+
+        thread = threading.Thread(target=run_worker)
+        thread.start()
+        thread.join(timeout=2.0)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(events, ['init', ('ok', True), ('nested', True), 'uninit'])
 
 
 if __name__ == '__main__':

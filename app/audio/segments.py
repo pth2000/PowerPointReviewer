@@ -19,13 +19,24 @@ from app.audio.captions import transfer_captions
 
 DEFAULT_SETTINGS = {'speed': 1.0, 'volume': 100, 'leading_ms': 0, 'trailing_ms': 0}
 _SECRET_KEYS = {'api_key', 'access_token', 'token', 'password', 'authorization'}
+_WINDOWS_RESERVED_STEM_RE = re.compile(r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$', re.IGNORECASE)
+
+
+def _sanitize_profile_value(value):
+    if isinstance(value, dict):
+        return {key: _sanitize_profile_value(item)
+                for key, item in value.items() if str(key).casefold() not in _SECRET_KEYS}
+    if isinstance(value, list):
+        return [_sanitize_profile_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_profile_value(item) for item in value)
+    return copy.deepcopy(value)
 
 
 def public_profile(profile):
     if not isinstance(profile, dict):
         return {}
-    return {key: public_profile(value) if isinstance(value, dict) else copy.deepcopy(value)
-            for key, value in profile.items() if str(key).casefold() not in _SECRET_KEYS}
+    return _sanitize_profile_value(profile)
 
 
 def profile_id(profile):
@@ -75,7 +86,9 @@ def process_wav(content, options):
 def cache_path(directory, reference):
     key = str(reference.get('key', ''))
     ext = str(reference.get('ext', '')).lower()
-    if not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', key) or ext not in ('wav', 'mp3'):
+    if (not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', key)
+            or _WINDOWS_RESERVED_STEM_RE.fullmatch(key)
+            or ext not in ('wav', 'mp3')):
         raise ValueError('片段的音频记录不完整，请重新生成配音。')
     return Path(directory) / f'{key}.{ext}'
 

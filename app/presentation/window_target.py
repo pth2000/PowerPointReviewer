@@ -24,33 +24,42 @@ _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 # 自身窗口不作为候选
 _SELF_PID = os.getpid()
 
-_user32 = ctypes.windll.user32
-_kernel32 = ctypes.windll.kernel32
+_user32 = ctypes.WinDLL('user32')
+_kernel32 = ctypes.WinDLL('kernel32')
 _EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
 
 # Win64 handles must not use ctypes' default 32-bit argument/return types.
 _user32.EnumWindows.argtypes = [_EnumWindowsProc, wintypes.LPARAM]
 _user32.EnumWindows.restype = wintypes.BOOL
 _user32.EnumChildWindows.argtypes = [wintypes.HWND, _EnumWindowsProc, wintypes.LPARAM]
+_user32.EnumChildWindows.restype = wintypes.BOOL
+_user32.GetForegroundWindow.argtypes = []
+_user32.GetForegroundWindow.restype = wintypes.HWND
 for _name in ('IsWindow', 'IsWindowVisible', 'IsIconic', 'GetWindowTextLengthW'):
     getattr(_user32, _name).argtypes = [wintypes.HWND]
 _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 _user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+_user32.GetWindowRect.restype = wintypes.BOOL
 _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 _user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
 _user32.GetAncestor.restype = wintypes.HWND
 _user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+_user32.GetClientRect.restype = wintypes.BOOL
 _user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+_user32.ClientToScreen.restype = wintypes.BOOL
 _user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
-_user32.MonitorFromWindow.restype = wintypes.HANDLE
+_user32.MonitorFromWindow.restype = wintypes.HMONITOR
 _user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+_user32.PostMessageW.restype = wintypes.BOOL
 _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 _kernel32.OpenProcess.restype = wintypes.HANDLE
 _kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD,
                                                wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+_kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
 _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+_kernel32.CloseHandle.restype = wintypes.BOOL
 
 
 class _MonitorInfo(ctypes.Structure):
@@ -58,7 +67,8 @@ class _MonitorInfo(ctypes.Structure):
                 ('rcWork', wintypes.RECT), ('dwFlags', wintypes.DWORD)]
 
 
-_user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_MonitorInfo)]
+_user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MonitorInfo)]
+_user32.GetMonitorInfoW.restype = wintypes.BOOL
 
 
 def _window_text(hwnd) -> str:

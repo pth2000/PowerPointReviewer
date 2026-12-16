@@ -200,11 +200,32 @@ def parse_slide_timing(slide, page):
     return SlideTiming(page, step, tuple(effects), has_media)
 
 
+_MAX_XML_ENTRY_BYTES = 32 * 1024 * 1024
+_ZIP_CHUNK_SIZE = 64 * 1024
+
+
+def _read_zip_member(archive, name, *, max_bytes=_MAX_XML_ENTRY_BYTES):
+    """按块上限读取 PPTX 内的 XML 部件，防止畸形压缩包占用过多内存或抛出裸 KeyError。"""
+    try:
+        info = archive.getinfo(name)
+    except KeyError as exc:
+        raise ValueError(f'无法读取 PPT 内容：缺少部件 {name}。') from exc
+    chunks = []
+    total = 0
+    with archive.open(info) as stream:
+        while chunk := stream.read(_ZIP_CHUNK_SIZE):
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError('PPT 文件结构异常，超出可读取的大小限制。')
+            chunks.append(chunk)
+    return b''.join(chunks)
+
+
 def read_slide_elements(source, pages):
     """按文稿中的页序读取页面，不将部件文件名当作页码。"""
     with ZipFile(Path(source)) as archive:
-        presentation = ET.fromstring(archive.read('ppt/presentation.xml'))
-        relationships = ET.fromstring(archive.read('ppt/_rels/presentation.xml.rels'))
+        presentation = ET.fromstring(_read_zip_member(archive, 'ppt/presentation.xml'))
+        relationships = ET.fromstring(_read_zip_member(archive, 'ppt/_rels/presentation.xml.rels'))
         targets = {node.get('Id'): node.get('Target') for node in relationships
                    if node.get('Type', '').endswith('/slide') and node.get('TargetMode') != 'External'}
         slides = presentation.find('p:sldIdLst', NS)
@@ -214,9 +235,11 @@ def read_slide_elements(source, pages):
         for page in pages:
             if not 1 <= page <= len(slides):
                 raise ValueError(f'讲稿包含第 {page} 页，但 PPT 只有 {len(slides)} 页。')
-            target = targets[slides[page - 1].get(f'{{{R}}}id')]
+            target = targets.get(slides[page - 1].get(f'{{{R}}}id'))
+            if not target:
+                raise ValueError(f'无法读取第 {page} 页的 PPT 内容。')
             part = target.lstrip('/') if target.startswith('/') else posixpath.normpath(posixpath.join('ppt', target))
-            result.append(ET.fromstring(archive.read(part)))
+            result.append(ET.fromstring(_read_zip_member(archive, part)))
         return tuple(result)
 
 

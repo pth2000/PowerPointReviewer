@@ -1054,6 +1054,74 @@ class AIStudioDialogTests(QtTestCase):
                 self.assertTrue(item.text().startswith(' '))
         self.assertEqual(saved.call_count, 3)
 
+    def test_exchange_dialog_import_handles_utf8_bom_and_invalid_utf8(self):
+        doc = ScriptDocument(SAMPLE_NOTES, '●')
+        scenario = BUILTIN_SCENARIOS[0]
+        resolved = resolve_lexicon([], [])
+        dlg = ExternalExchangeDialog(doc, [1], scenario, resolved)
+        self.addCleanup(self._dispose, dlg)
+
+        bom_path = Path(self.tmpdir.name) / 'reply_bom.json'
+        bom_path.write_bytes(b'\xef\xbb\xbf{"pages": []}')
+        bad_path = Path(self.tmpdir.name) / 'reply_bad.bin'
+        bad_path.write_bytes(b'\xff\xfe\x80\x81')
+
+        with patch('ui.dialogs.ai_studio.exchange_dialog.QFileDialog.getOpenFileName',
+                   return_value=(str(bom_path), '')), \
+             patch.object(dlg, '_notify') as notify:
+            dlg._load_import_file()
+        self.assertEqual(dlg.import_edit.toPlainText(), '{"pages": []}')
+        notify.assert_not_called()
+
+        with patch('ui.dialogs.ai_studio.exchange_dialog.QFileDialog.getOpenFileName',
+                   return_value=(str(bad_path), '')), \
+             patch.object(dlg, '_notify') as notify:
+            dlg._load_import_file()
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args[0][0], 'error')
+        self.assertEqual(notify.call_args[0][1], '读取失败')
+
+    def test_bind_theme_refresh_key_replaces_callback_and_cleans_up_on_destroy(self):
+        from qfluentwidgets import isDarkTheme
+
+        from ui.dialogs.ai_studio.widgets import bind_theme_refresh
+
+        original = Theme.DARK if isDarkTheme() else Theme.LIGHT
+        other = Theme.LIGHT if original == Theme.DARK else Theme.DARK
+        widget = QPushButton()
+        calls: list[str] = []
+        bind_theme_refresh(widget, lambda _w: calls.append('first'), key='button_style')
+        bind_theme_refresh(widget, lambda _w: calls.append('second'), key='button_style')
+
+        try:
+            setTheme(other)
+            self.qt.processEvents()
+            self.assertEqual(calls, ['second'])
+
+            calls.clear()
+            widget.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            self.qt.processEvents()
+
+            setTheme(original)
+            self.qt.processEvents()
+            self.assertEqual(calls, [])
+        finally:
+            setTheme(original)
+            self.qt.processEvents()
+
+    def test_audition_guard_ignores_request_while_preview_busy(self):
+        dlg = self._make_dialog(cache_identity='deck-audition-busy-test')
+        preview = Mock()
+        preview.busy.return_value = True
+        preview.playing.return_value = True
+        dlg._preview = preview
+
+        dlg._start_audition('测试分段试听。', '第 1 页')
+        preview.stop.assert_not_called()
+        preview.start.assert_not_called()
+        preview.play.assert_not_called()
+
     def _flush_events(self, rounds: int = 5):
         for _ in range(rounds):
             self.qt.processEvents()
@@ -1410,6 +1478,82 @@ class AIStudioDialogTests(QtTestCase):
         self.assertEqual(len({b.width() for b in exch_dlg.mode_switch._buttons.values()}), 1)
 
 
+class StudioTaskCancelTests(QtTestCase):
+    def test_studio_tasks_emit_cancelled_instead_of_failed_after_interruption(self):
+        from PySide6.QtTest import QSignalSpy
+
+        from app.ai_studio.pipeline import ResponseParseError
+        from app.ai_studio.prompts import find_scenario
+        from tasks.ai_studio_task import StudioOptimizeTask, StudioWordReadingTask
+
+        wtask = StudioWordReadingTask('OLED', {'base_url': 'https://example.invalid/v1', 'model': 'm'})
+        cancelled_spy, failed_spy = QSignalSpy(wtask.cancelled_signal), QSignalSpy(wtask.failed)
+        w_cancelled = [False]
+
+        def fail_word(*_args, **_kwargs):
+            w_cancelled[0] = True
+            raise ResponseParseError('truncated', raw_text='{')
+
+        with patch.object(wtask, 'isInterruptionRequested', side_effect=lambda: w_cancelled[0]), \
+             patch('tasks.ai_studio_task.suggest_word_readings', side_effect=fail_word):
+            wtask.run()
+        self.assertEqual((cancelled_spy.count(), failed_spy.count()), (1, 0))
+
+        otask = StudioOptimizeTask(
+            ScriptDocument({1: '讲稿第一页。'}, '●'),
+            [1],
+            find_scenario('pronunciation'),
+            resolve_lexicon([], []),
+            {'base_url': 'https://example.invalid/v1', 'model': 'm'},
+        )
+        opt_failed, opt_summary = QSignalSpy(otask.failed), QSignalSpy(otask.finished_summary)
+        o_cancelled = [False]
+
+        def fail_opt(*_args, **_kwargs):
+            o_cancelled[0] = True
+            raise RuntimeError('connection reset')
+
+        with patch.object(otask, 'isInterruptionRequested', side_effect=lambda: o_cancelled[0]), \
+             patch('tasks.ai_studio_task.optimize_pages', side_effect=fail_opt):
+            otask.run()
+        self.assertEqual((opt_failed.count(), opt_summary.count()), (0, 1))
+        summary = opt_summary.at(0)[0]
+        self.assertTrue(summary['cancelled'])
+        self.assertEqual(summary['total_pages'], 1)
+        self.assertEqual(summary['cached_pages'], 0)
+        self.assertNotIn('total', summary)
+        self.assertNotIn('cached', summary)
+
+        # 多页场景下先完成第 1 页（命中缓存并含保护词）再在第 2 页被取消，汇总须保留已完成计数与正确键名。
+        otask2 = StudioOptimizeTask(
+            ScriptDocument({1: '讲稿第一页。', 2: '讲稿第二页。'}, '●'),
+            [1, 2],
+            find_scenario('pronunciation'),
+            resolve_lexicon([], []),
+            {'base_url': 'https://example.invalid/v1', 'model': 'm'},
+        )
+        opt_failed2, opt_summary2 = QSignalSpy(otask2.failed), QSignalSpy(otask2.finished_summary)
+        o_cancelled2 = [False]
+
+        def partial_then_cancel(*_args, **kwargs):
+            kwargs['on_page_ready'](1, [], True, ['OLED'])
+            o_cancelled2[0] = True
+            raise RuntimeError('cancelled mid-stream')
+
+        with patch.object(otask2, 'isInterruptionRequested', side_effect=lambda: o_cancelled2[0]), \
+             patch('tasks.ai_studio_task.optimize_pages', side_effect=partial_then_cancel):
+            otask2.run()
+        self.assertEqual((opt_failed2.count(), opt_summary2.count()), (0, 1))
+        summary2 = opt_summary2.at(0)[0]
+        self.assertEqual(summary2, {
+            'total_pages': 2,
+            'succeeded': 1,
+            'failed': 0,
+            'cached_pages': 1,
+            'cancelled': True,
+            'guarded_terms': ['OLED'],
+            'skipped_edits': 0,
+        })
 
 
 if __name__ == '__main__':

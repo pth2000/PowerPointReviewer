@@ -222,7 +222,13 @@ def log_display():
     if sys.platform != 'win32':
         return
     try:
-        user32 = ctypes.windll.user32
+        user32 = ctypes.WinDLL('user32')
+        user32.GetThreadDpiAwarenessContext.argtypes = []
+        user32.GetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+        user32.GetAwarenessFromDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.GetAwarenessFromDpiAwarenessContext.restype = ctypes.c_int
+        user32.AreDpiAwarenessContextsEqual.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        user32.AreDpiAwarenessContextsEqual.restype = ctypes.c_int
         context = user32.GetThreadDpiAwarenessContext()
         level = user32.GetAwarenessFromDpiAwarenessContext(context)
         per_monitor_v2 = bool(user32.AreDpiAwarenessContextsEqual(context, ctypes.c_void_p(-4)))

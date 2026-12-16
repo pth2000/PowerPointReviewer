@@ -6,12 +6,15 @@ import unittest
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
+from ui import theme
+
 
 class QtTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
         cls.qt = QApplication.instance() or QApplication([])
+        theme.patch_fluent_styles()
 
     def wait_for_history(self, dialog, timeout=10):
         deadline = time.monotonic() + timeout

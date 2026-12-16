@@ -110,14 +110,12 @@ class SessionHistoryDialog(ThemedDialog):
         self.link_ppt_button.setToolTip('为选中记录选择对应文稿，保留已有讲稿和配音')
         self.open_button = PrimaryPushButton('加载选中记录', self)
         self.delete_button = PushButton('删除选中记录', self)
-        self.cancel_button = PushButton('关闭', self)
 
         self.refresh_button.clicked.connect(self.reload_records)
         self.select_all_button.clicked.connect(self.select_all_records)
         self.link_ppt_button.clicked.connect(self.associate_selected)
         self.open_button.clicked.connect(self.accept_selected)
         self.delete_button.clicked.connect(self.delete_selected)
-        self.cancel_button.clicked.connect(self.reject)
 
         button_layout = QHBoxLayout()
         button_layout.addWidget(self.refresh_button)
@@ -126,7 +124,6 @@ class SessionHistoryDialog(ThemedDialog):
         button_layout.addStretch(1)
         button_layout.addWidget(self.open_button)
         button_layout.addWidget(self.delete_button)
-        button_layout.addWidget(self.cancel_button)
         button_layout.setSpacing(10)
         button_layout.setContentsMargins(0, 10, 0, 0)
 

@@ -6,6 +6,7 @@ import re
 import wave
 from pathlib import Path
 
+from app.audio import segments as segment_audio
 from app.audio.concurrency import cache_lock
 from app.workspaces import TemporaryWorkspace
 
@@ -18,7 +19,7 @@ def is_sentence_key(value):
 
 def cache_key(text, profile):
     payload = json.dumps(
-        {'version': 1, 'text': ' '.join(text.split()), 'profile': profile},
+        {'version': 1, 'text': ' '.join(text.split()), 'profile': segment_audio.public_profile(profile)},
         ensure_ascii=False,
         sort_keys=True,
     )

@@ -433,7 +433,7 @@ class AudioReviewTests(QtTestCase):
         self.page.project.audio_edits[0] = {'spoken_text': '第一段的读音修正'}
         self.dialog._populate_segments()
         self.assertEqual(self.dialog.script_text.text(), '第一段的读音修正')
-        def synthesize(text, path):
+        def synthesize(text, path, **_kwargs):
             make_wav(Path(path), seconds=1)
         self.dialog.speed.setValue(2)
         with patch.object(self.engine, 'save_file', side_effect=synthesize), \
@@ -624,7 +624,7 @@ class AudioReviewTests(QtTestCase):
         audio_before = list(self.page.project.note_cache_keys)
         voices = []
 
-        def synthesize(engine, text, path):
+        def synthesize(engine, text, path, **_kwargs):
             voices.append(engine.get_generation_profile()['voice_name'])
             make_wav(Path(path))
 
@@ -971,6 +971,49 @@ class AudioReviewTests(QtTestCase):
         self.page.audio_changed.emit()
         self.assertFalse(self.dialog.candidates)
         self.assertFalse(self.dialog.drafts)
+
+
+class AudioTaskCancelTests(QtTestCase):
+    def test_preview_and_audio_review_tasks_suppress_errors_when_cancelled(self):
+        from PySide6.QtTest import QSignalSpy
+
+        from tasks.audio_review_task import AudioReviewTask
+        from tasks.preview_task import PreviewTask
+        from tts_engine import TTSEngine
+
+        engine = TTSEngine()
+        engine.set_mode('edge')
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / 'preview.mp3'
+            ptask = PreviewTask(engine, '测试', str(out))
+            err_spy, fin_spy = QSignalSpy(ptask.signal_error), QSignalSpy(ptask.signal_finish)
+            p_cancelled = [False]
+
+            def fail_preview(*_args, **_kwargs):
+                p_cancelled[0] = True
+                raise RuntimeError('aborted')
+
+            with patch.object(ptask, 'isInterruptionRequested', side_effect=lambda: p_cancelled[0]), \
+                 patch.object(ptask.tts_engine, 'save_file', side_effect=fail_preview):
+                ptask.run()
+            self.assertEqual((err_spy.count(), fin_spy.count()), (0, 0))
+
+            rtask = AudioReviewTask(
+                [{'index': 0, 'base_path': str(out), 'spoken_text': '测试', 'settings': {}}],
+                folder,
+                engine=engine,
+            )
+            r_err, r_ready = QSignalSpy(rtask.failed), QSignalSpy(rtask.ready)
+            r_cancelled = [False]
+
+            def fail_review(*_args, **_kwargs):
+                r_cancelled[0] = True
+                raise RuntimeError('aborted')
+
+            with patch.object(rtask, 'isInterruptionRequested', side_effect=lambda: r_cancelled[0]), \
+                 patch.object(rtask.engine, 'save_file', side_effect=fail_review):
+                rtask.run()
+            self.assertEqual((r_err.count(), r_ready.count()), (0, 0))
 
 
 if __name__ == '__main__':

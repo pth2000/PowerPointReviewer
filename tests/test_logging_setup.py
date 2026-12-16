@@ -1,5 +1,6 @@
 """隔离验证日志入口、异常堆栈、脱敏及文件滚动，避免改写测试进程的全局钩子。"""
 
+import logging
 import os
 import re
 import subprocess
@@ -9,7 +10,7 @@ import textwrap
 import unittest
 from pathlib import Path
 
-from app.logging_setup import _redact
+from app.logging_setup import _redact, _SourceFilter
 
 
 class LoggingSetupTests(unittest.TestCase):
@@ -117,4 +118,11 @@ class LoggingSetupTests(unittest.TestCase):
                      '"password": "two words private123"', 'https://private123:password@host',
                      '?TrustedClientToken=private123&query=ok'):
             self.assertNotIn('private123', _redact(text))
+
+        rec = logging.LogRecord(
+            name='pptreviewer', level=logging.ERROR, pathname=__file__, lineno=1,
+            msg='failed with api_key=%s', args=('sk-private123456789',), exc_info=None,
+        )
+        self.assertTrue(_SourceFilter().filter(rec))
+        self.assertNotIn('sk-private123456789', rec.msg)
 

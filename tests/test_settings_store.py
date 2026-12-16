@@ -5,7 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from qt_test_case import QtTestCase
 
@@ -74,6 +74,14 @@ class ConfigBoundaryTests(QtTestCase):
             self.assertFalse(self.store.save())
         self.assertIn('engine export fixture', logs.output[0])
         self.assertEqual(json.loads(self.path.read_text(encoding='utf-8')), {'previous': True})
+
+        self.engine.export_persistent_state.side_effect = None
+        self.engine.export_persistent_state.return_value = {'engine': 'fixture'}
+        with patch.object(Path, 'replace', side_effect=OSError('disk full')):
+            with self.assertLogs('pptreviewer', level='ERROR'):
+                self.assertFalse(self.store.save())
+        self.assertEqual(json.loads(self.path.read_text(encoding='utf-8')), {'previous': True})
+        self.assertEqual(list(self.path.parent.glob('*.tmp')), [])
 
     def test_valid_configuration_round_trip_preserves_engine_and_app_values(self):
         self.engine.export_persistent_state.return_value = {'engine': 'fixture'}

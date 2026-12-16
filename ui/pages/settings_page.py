@@ -31,6 +31,7 @@ from qfluentwidgets import (
     ToolButton,
     isDarkTheme,
 )
+from shiboken6 import isValid
 
 from app import paths
 from app.app_context import AppContext
@@ -49,6 +50,7 @@ from tasks.preview_task import PreviewTask
 from tasks.update_task import UpdateCheckTask, UpdateDownloadTask
 from tasks.voice_catalog_task import VoiceCatalogTask
 from ui import icons, theme
+from ui.compact_bar import SCREEN_MODE_LABELS
 from ui.dialogs.hotkey_dialog import HotkeyDialog
 from ui.dialogs.preview_text_dialog import PreviewTextMessageBox
 from ui.dialogs.qwen_clone_voice_dialog import QwenCloneVoiceDialog
@@ -99,6 +101,9 @@ class SettingInterface(QWidget, Ui_settingInterface):
     sync_playback_changed = Signal(bool)
     countdown_preferences_changed = Signal(bool, int)
     slideshow_preferences_changed = Signal()
+    compact_auto_enter_changed = Signal(bool)
+    compact_screen_changed = Signal(str)
+    compact_hide_capture_changed = Signal(bool)
     usage_guide_requested = Signal()
     advanced_guide_requested = Signal()
     resume_session_changed = Signal(bool)
@@ -204,6 +209,7 @@ class SettingInterface(QWidget, Ui_settingInterface):
         self._automatic_update_checked = False
         self._update_check_automatic = False
         self._update_bar = None
+        self._pending_update_info = None
 
         self.preview_player = QMediaPlayer()
         self.preview_audio_output = QAudioOutput()
@@ -685,6 +691,7 @@ class SettingInterface(QWidget, Ui_settingInterface):
         self.setup_sync_playback_card()
         self.setup_page_turn_card()
         self.setup_slideshow_preferences_card()
+        self.setup_compact_mode_card()
         self.add_section_label('外观', append=True)
         self.setup_appearance_cards()
         self.setup_auto_update_card()
@@ -1031,6 +1038,109 @@ class SettingInterface(QWidget, Ui_settingInterface):
         self.ctx.app_settings.set('slideshow_windowed', bool(self.slideshow_display_combo.currentData()))
         self.ctx.config.save_later()
         self.slideshow_preferences_changed.emit()
+
+    def setup_compact_mode_card(self):
+        card = self._make_setting_group()
+        self.compact_mode_card = card
+
+        auto_item = self._add_group_row(
+            card,
+            '放映时自动弹出悬浮条',
+            '开始放映对应 PPT 时自动弹出悬浮条，退出放映后恢复',
+            icons.FluentSystemIcon.SLIDES,
+            help_text='无论是从软件开始同步放映，还是直接在 PowerPoint / WPS 中独立放映已关联的 PPT，'
+                      '都会自动弹出悬浮控制条；独立放映时自动展开当前讲稿并实时跟随换页与页内点击动画，'
+                      '退出放映后恢复主窗口。也可在悬浮控制条的“更多”菜单中切换。',
+        )
+        self.compact_auto_enter_switch = SwitchButton(auto_item)
+        self.compact_auto_enter_switch.setOnText('启用')
+        self.compact_auto_enter_switch.setOffText('停用')
+        self.compact_auto_enter_switch.setChecked(bool(self.ctx.app_settings.get('compact_mode_auto_enter')))
+        self.compact_auto_enter_switch.checkedChanged.connect(self.on_compact_auto_enter_changed)
+        auto_item.layout().addWidget(self.compact_auto_enter_switch, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        screen_item = self._add_group_row(
+            card,
+            '悬浮控制条显示屏幕',
+            '多屏环境下选择悬浮控制条显示的屏幕',
+            icons.FluentSystemIcon.FULL_SCREEN,
+            help_text='跟随放映屏：有正在进行的 PPT 放映时显示在放映屏，未放映时留在主窗口屏。'
+                      '留在主窗口屏：始终留在主窗口所在屏，避免投屏时出现在观众屏。'
+                      '记住拖动位置：恢复上次手动拖动到的屏幕与位置。',
+        )
+        self.compact_screen_combo = ComboBox(screen_item)
+        self.compact_screen_combo.setFixedSize(QSize(self.CONTROL_WIDTH, 33))
+        for value, label in SCREEN_MODE_LABELS:
+            self.compact_screen_combo.addItem(label, userData=value)
+        current_mode = str(self.ctx.app_settings.get('compact_mode_screen') or 'slideshow')
+        index = next((i for i, (value, _label) in enumerate(SCREEN_MODE_LABELS) if value == current_mode), 0)
+        self.compact_screen_combo.setCurrentIndex(index)
+        self.compact_screen_combo.currentIndexChanged.connect(self.on_compact_screen_changed)
+        screen_item.layout().addWidget(self.compact_screen_combo, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        privacy_item = self._add_group_row(
+            card,
+            '防录屏隐藏悬浮条',
+            '悬浮控制条不对录屏、屏幕共享和远程桌面显示',
+            FluentIcon.HIDE,
+            help_text='开启后悬浮控制条仅在本机屏幕可见，录屏、共享画面及远程桌面中均不显示。'
+                      '也可在悬浮控制条的“更多”菜单中切换。',
+        )
+        self.compact_hide_capture_switch = SwitchButton(privacy_item)
+        self.compact_hide_capture_switch.setOnText('启用')
+        self.compact_hide_capture_switch.setOffText('停用')
+        self.compact_hide_capture_switch.setChecked(bool(self.ctx.app_settings.get('compact_mode_hide_capture')))
+        self.compact_hide_capture_switch.checkedChanged.connect(self.on_compact_hide_capture_changed)
+        privacy_item.layout().addWidget(self.compact_hide_capture_switch, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._preference_section_layout.addWidget(card)
+
+    def refresh_compact_auto_enter_state(self):
+        control = getattr(self, 'compact_auto_enter_switch', None)
+        if control is None:
+            return
+        control.blockSignals(True)
+        control.setChecked(bool(self.ctx.app_settings.get('compact_mode_auto_enter')))
+        control.blockSignals(False)
+
+    def on_compact_auto_enter_changed(self, checked):
+        checked = bool(checked)
+        if checked != bool(self.ctx.app_settings.get('compact_mode_auto_enter')):
+            self.ctx.app_settings.set('compact_mode_auto_enter', checked)
+            self.ctx.config.save_later()
+        self.compact_auto_enter_changed.emit(checked)
+
+    def refresh_compact_screen_state(self):
+        combo = getattr(self, 'compact_screen_combo', None)
+        if combo is None:
+            return
+        current_mode = str(self.ctx.app_settings.get('compact_mode_screen') or 'slideshow')
+        index = next((i for i, (value, _label) in enumerate(SCREEN_MODE_LABELS) if value == current_mode), 0)
+        combo.blockSignals(True)
+        combo.setCurrentIndex(index)
+        combo.blockSignals(False)
+
+    def on_compact_screen_changed(self, _index):
+        mode = str(self.compact_screen_combo.currentData() or 'slideshow')
+        if mode != self.ctx.app_settings.get('compact_mode_screen'):
+            self.ctx.app_settings.set('compact_mode_screen', mode)
+            self.ctx.config.save_later()
+        self.compact_screen_changed.emit(mode)
+
+    def refresh_compact_hide_capture_state(self):
+        control = getattr(self, 'compact_hide_capture_switch', None)
+        if control is None:
+            return
+        control.blockSignals(True)
+        control.setChecked(bool(self.ctx.app_settings.get('compact_mode_hide_capture')))
+        control.blockSignals(False)
+
+    def on_compact_hide_capture_changed(self, checked):
+        checked = bool(checked)
+        if checked != bool(self.ctx.app_settings.get('compact_mode_hide_capture')):
+            self.ctx.app_settings.set('compact_mode_hide_capture', checked)
+            self.ctx.config.save_later()
+        self.compact_hide_capture_changed.emit(checked)
 
     def setup_page_turn_card(self):
         """创建翻页方式卡片。"""
@@ -1399,6 +1509,7 @@ class SettingInterface(QWidget, Ui_settingInterface):
             self._voice_card.deleteLater()
             self._voice_card = None
             self._voice_combo = None
+            self._voice_refresh_button = None
 
         voices_list = []
         if self.ctx.tts_engine.get_mode() == 'qwen_clone':
@@ -1584,14 +1695,15 @@ class SettingInterface(QWidget, Ui_settingInterface):
         """处理目录刷新结果，并在成功后重建地区和音色选项。"""
         self._catalog_thread = None
         if not ok:
-            if self._voice_refresh_button is not None:
+            if self._voice_refresh_button is not None and isValid(self._voice_refresh_button):
                 self._voice_refresh_button.setEnabled(True)
             self.create_error_info_bar('刷新失败', f'详情：{message}')
             return
 
-        # 服务端可能新增地区，因此引擎选项和音色下拉都需重绘。
-        self.apply_engine_schema_to_ui()
-        self.setup_voices_list()
+        # 服务端可能新增地区，仅仍在 Edge-TTS 视图时重绘引擎选项和音色下拉。
+        if self.ctx.tts_engine.get_mode() == 'edge':
+            self.apply_engine_schema_to_ui()
+            self.setup_voices_list()
         self.create_success_info_bar('音色列表已更新', message)
 
     def _on_voice_combo_changed(self, index: int):
@@ -1817,16 +1929,41 @@ class SettingInterface(QWidget, Ui_settingInterface):
         self.update_thread.start()
         self.update_download_started.emit()
 
+    def apply_pending_update(self) -> bool:
+        """在主窗口确认真正退出前把已下载的更新交由 Velopack 安装。"""
+        info = self._pending_update_info
+        if info is None:
+            return True
+        self._pending_update_info = None
+        try:
+            manager = updater.create_manager()
+            if manager is None:
+                raise RuntimeError('当前运行方式不支持在线更新。')
+            manager.wait_exit_then_apply_updates(info)
+        except Exception as e:
+            self.set_update_button()
+            self.create_error_info_bar('更新失败', str(e))
+            return False
+        return True
+
+    def cancel_pending_update(self):
+        """退出被取消时清空待安装更新并恢复检查更新按钮。"""
+        if self._pending_update_info is not None:
+            self._pending_update_info = None
+            self.set_update_button()
+
     def on_update_downloaded(self, info, error: str):
-        """下载完成后交由 Velopack 在退出时安装，并关闭主窗口。"""
-        if not error:
-            try:
-                updater.create_manager().wait_exit_then_apply_updates(info)
-            except Exception as e:
-                error = str(e)
+        """下载完成后触发主窗口退出，待确认退出后再交由 Velopack 安装。"""
+        if getattr(self.window(), '_waiting_to_close', False):
+            return
         if error:
             self.set_update_button()
             self.create_error_info_bar('更新失败', error)
             return
+        self._pending_update_info = info
         self.set_update_button('正在重启…', False)
-        self.window().close()
+        window = self.window()
+        if getattr(window, 'setting_interface', None) is self:
+            window.close()
+        elif self.apply_pending_update():
+            window.close()

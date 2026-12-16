@@ -32,6 +32,8 @@ _QT_KEY_NAMES = {
 }
 for _n in range(1, 13):
     _QT_KEY_NAMES[getattr(Qt.Key, f'Key_F{_n}')] = f'F{_n}'
+for _c in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789':
+    _QT_KEY_NAMES[getattr(Qt.Key, f'Key_{_c}')] = _c
 
 _MODIFIER_KEYS = {
     Qt.Key.Key_Control, Qt.Key.Key_Alt, Qt.Key.Key_Shift,

@@ -3,7 +3,8 @@
 from PySide6.QtCore import QPointF, QRect, QSize, Qt
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QStyle, QStyleOptionViewItem
-from qfluentwidgets import RoundMenu
+from qfluentwidgets import RoundMenu, Theme
+from qfluentwidgets.common.icon import Icon
 from qfluentwidgets.components.widgets.menu import ShortcutMenuItemDelegate
 
 
@@ -18,8 +19,15 @@ class _IconMenuDelegate(ShortcutMenuItemDelegate):
         if self._isSeparator(index):
             return
         action = index.data(Qt.ItemDataRole.UserRole)
-        if action is None or action.icon().isNull():
+        if action is None:
             return
+        icon = action.icon()
+        if icon.isNull():
+            return
+        if isinstance(icon, Icon):
+            # Action.icon() 返回的 Icon 直接绑定原始路径，不经 FluentIconBase.icon(Theme.AUTO) 着色；
+            # 在深色模式下需按当前主题解析，避免单色 SVG 退回默认的黑色填充。
+            icon = icon.fluentIcon.icon(Theme.AUTO)
         view = self.parent()
         opt = QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
@@ -36,7 +44,7 @@ class _IconMenuDelegate(ShortcutMenuItemDelegate):
         painter.translate(origin)
         mode = QIcon.Mode.Normal if action.isEnabled() else QIcon.Mode.Disabled
         state = QIcon.State.On if action.isChecked() else QIcon.State.Off
-        action.icon().paint(painter, QRect(0, 0, size, size), Qt.AlignmentFlag.AlignCenter, mode, state)
+        icon.paint(painter, QRect(0, 0, size, size), Qt.AlignmentFlag.AlignCenter, mode, state)
         painter.restore()
 
 

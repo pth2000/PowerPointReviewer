@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from app.ai_studio.cache import StudioCache
 from app.ai_studio.exchange import export_task_markdown, parse_external_result
@@ -923,6 +924,86 @@ class MultiProtocolLLMTests(unittest.TestCase):
         self.assertEqual(preset_map['volcengine'].default_model, 'doubao-seed-2-1-pro-260915')
         self.assertEqual(preset_map['minimax'].default_model, 'MiniMax-M3')
 
+    def test_transport_disables_http_redirects(self):
+        from app.ai_studio import transport
 
+        recorded: list[dict] = []
 
+        class _FakeResponse:
+            status_code = 200
+            text = '{"ok": true}'
 
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def aiter_bytes(self):
+                yield b'data: {"ok": true}\n\n'
+
+        class _FakeClient:
+            def __init__(self, **kwargs):
+                recorded.append(kwargs)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def stream(self, *_args, **_kwargs):
+                return _FakeResponse()
+
+            async def get(self, *_args, **_kwargs):
+                return _FakeResponse()
+
+        with patch('httpx.AsyncClient', _FakeClient):
+            res = transport.post_stream(
+                'https://example.invalid/v1/chat/completions',
+                headers={'Authorization': 'Bearer demo'},
+                payload={'model': 'demo'},
+                timeout=15,
+                on_chunk=lambda _chunk: True,
+                cancelled=lambda: False,
+            )
+            self.assertEqual(res.status_code, 200)
+            res2 = transport.get_json(
+                'https://example.invalid/v1/models',
+                headers={'Authorization': 'Bearer demo'},
+                timeout=15,
+                cancelled=lambda: False,
+            )
+            self.assertEqual(res2.status_code, 200)
+
+        self.assertEqual(len(recorded), 2)
+        self.assertTrue(all(item.get('follow_redirects') is False for item in recorded))
+
+    def test_optimize_pages_treats_post_cancel_errors_as_cancelled(self):
+        doc = ScriptDocument({1: '测试讲稿第一页内容。'}, '●')
+        scenario = find_scenario('pronunciation')
+        resolved = resolve_lexicon([], [])
+        llm_cfg = {'base_url': 'https://example.invalid/v1', 'api_key': 'demo', 'model': 'demo'}
+
+        for exc in (ResponseParseError('partial json', raw_text='{'), RuntimeError('socket closed')):
+            with self.subTest(exc=type(exc).__name__):
+                cancelled_flag = {'value': False}
+                errors: list[tuple[int, str, str]] = []
+
+                def fake_call(*_args, **_kwargs):
+                    cancelled_flag['value'] = True
+                    raise exc
+
+                summary = optimize_pages(
+                    doc,
+                    [1],
+                    scenario,
+                    resolved,
+                    llm_config=llm_cfg,
+                    chat_fn=fake_call,
+                    on_page_error=lambda page, short, detail: errors.append((page, short, detail)),
+                    cancelled=lambda: cancelled_flag['value'],
+                )
+                self.assertTrue(summary['cancelled'])
+                self.assertEqual(summary['failed'], 0)
+                self.assertEqual(errors, [])

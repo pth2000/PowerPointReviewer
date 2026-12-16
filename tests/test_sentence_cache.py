@@ -263,6 +263,23 @@ class SentenceCacheTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, '第 7 页 · 第 2 段 · 第 2 句'):
             task._save_one_note_wav(1, notes[1], task.tts_engine.get_generation_profile())
 
+    def test_tts_profile_and_cache_keys_strip_credentials(self):
+        engine = TTSEngine()
+        engine.set_mode('bailian')
+        engine.set_current_option('api_key', 'sk-secret-alpha-123456')
+        engine.set_current_option('model', 'cosyvoice-v3-flash')
+        profile_a = engine.get_generation_profile()
+        self.assertNotIn('api_key', profile_a.get('options', {}))
+        key_a = engine.build_audio_cache_key('测试文本')
+
+        engine.set_current_option('api_key', 'sk-secret-beta-654321')
+        self.assertEqual(profile_a, engine.get_generation_profile())
+        self.assertEqual(key_a, engine.build_audio_cache_key('测试文本'))
+        self.assertEqual(
+            cache_key('测试文本', {'mode': 'bailian', 'options': {'api_key': 'sk-a', 'authorization': 'Bearer a', 'voice': 'v1'}}),
+            cache_key('测试文本', {'mode': 'bailian', 'options': {'api_key': 'sk-b', 'token': 't-b', 'voice': 'v1'}}),
+        )
+
 
 class SpeechSegmentationTests(unittest.TestCase):
     def test_unpunctuated_technical_clause_is_kept_whole(self):

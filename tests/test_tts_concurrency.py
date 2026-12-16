@@ -234,3 +234,88 @@ class BatchConcurrencyTests(unittest.TestCase):
                 self.generate([{'page': 1, 'text': '正文'}])
         self.assertIsNone(self.engine._synthesis_session)
         self.assertFalse(list(self.cache.glob('*.tmp.*')))
+
+    def test_edge_silence_padding_propagates_session_cancellation_to_decode(self):
+        from app.audio.decode import decode_pcm
+
+        cancelled = threading.Event()
+        session = SynthesisSession(RequestGate(2, 0), cancelled.is_set)
+        self.engine._synthesis_session = session
+        self.addCleanup(lambda: setattr(self.engine, '_synthesis_session', None))
+        self.engine.set_current_option('leading_silence_ms', 120)
+        target = self.output / 'padded.wav'
+
+        def fake_synth(_mode, _text, raw_target, *_args, **_kwargs):
+            Path(raw_target).write_bytes(b'fake-mp3')
+
+        seen = {}
+
+        def fake_decode_edge_wav(source, *, cancelled=None):
+            seen['source'] = source
+            seen['cancelled'] = cancelled
+            if cancelled is not None and cancelled():
+                raise InterruptedError('配音生成已停止')
+            return wav_content(12000)
+
+        # 在合成完成后取消，save_file_by_mode 应在解码前中止且不落盘。
+        def synth_then_cancel(_mode, _text, raw_target, *_args, **_kwargs):
+            Path(raw_target).write_bytes(b'fake-mp3')
+            cancelled.set()
+
+        with patch.object(self.engine, '_synthesize_file_by_mode', side_effect=synth_then_cancel), \
+             patch('app.audio.decode.decode_edge_wav', side_effect=fake_decode_edge_wav):
+            with self.assertRaises(InterruptedError):
+                self.engine.save_file_by_mode('edge', '你好', str(target))
+        self.assertFalse(target.exists())
+
+        # 未取消时，decode_edge_wav 收到有效的会话 cancelled 回调并完成留白处理。
+        cancelled.clear()
+        with patch.object(self.engine, '_synthesize_file_by_mode', side_effect=fake_synth), \
+             patch('app.audio.decode.decode_edge_wav', side_effect=fake_decode_edge_wav):
+            self.engine.save_file_by_mode('edge', '你好', str(target))
+        self.assertIs(seen['cancelled'], session.cancelled)
+        self.assertTrue(target.exists())
+
+        # decode_pcm 收到空 errorString() 时仍须停止 decoder 并抛出非空 invalid_message。
+        from PySide6.QtCore import QObject, Signal
+        from PySide6.QtMultimedia import QAudioDecoder
+
+        class FakeDecoder(QObject):
+            bufferReady = Signal()
+            finished = Signal()
+            error = Signal(object)
+
+            def __init__(self, parent=None):
+                super().__init__(parent)
+                self.stop_calls = 0
+
+            def setAudioFormat(self, _fmt):
+                pass
+
+            def setSource(self, _url):
+                pass
+
+            def errorString(self):
+                return ''
+
+            def start(self):
+                self.error.emit(QAudioDecoder.Error.FormatError)
+
+            def stop(self):
+                self.stop_calls += 1
+
+        holder = {}
+
+        def make_decoder(parent=None):
+            holder['decoder'] = FakeDecoder(parent)
+            return holder['decoder']
+
+        sample = self.output / 'bad.mp3'
+        sample.write_bytes(b'bad')
+        with patch('app.audio.decode.QAudioDecoder', side_effect=make_decoder):
+            with self.assertRaisesRegex(RuntimeError, '自定义无效音频提示'):
+                decode_pcm(
+                    sample, sample_rate=24000, channels=1, on_chunk=lambda _b: None,
+                    timeout_ms=1000, timeout_message='超时', invalid_message='自定义无效音频提示',
+                )
+        self.assertGreaterEqual(holder['decoder'].stop_calls, 1)

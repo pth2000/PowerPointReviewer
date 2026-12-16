@@ -106,11 +106,12 @@ class _RegionToolTipFilter(ToolTipFilter):
 
     def set_region(self, text='', rect=None):
         parent = self.parent()
-        parent.setToolTip(text)
         if not text or rect is None:
             self.hideToolTip()
+            parent.setToolTip('')
             return
         self._anchor.setGeometry(rect.toAlignedRect())
+        parent.setToolTip(text)
         self.isEnter = True
         if self._tooltip is None:
             self._tooltip = self._createToolTip()

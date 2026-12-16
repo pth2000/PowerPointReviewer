@@ -151,6 +151,22 @@ class SynthesisSession:
         self.local = threading.local()
         self.sessions = []
         self.lock = threading.Lock()
+        self._cache = {}
+        self._cache_locks = {}
+
+    def cached_value(self, key, loader):
+        with self.lock:
+            if key in self._cache:
+                return self._cache[key]
+            key_lock = self._cache_locks.setdefault(key, threading.Lock())
+        with key_lock:
+            with self.lock:
+                if key in self._cache:
+                    return self._cache[key]
+            value = loader()
+            with self.lock:
+                self._cache[key] = value
+            return value
 
     def http(self):
         import requests

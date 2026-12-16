@@ -508,6 +508,9 @@ def optimize_pages(
             summary['cancelled'] = True
             break
         except ResponseParseError as exc:
+            if cancelled and cancelled():
+                summary['cancelled'] = True
+                break
             detail = f'{exc}\n\n模型原始回复：\n{exc.raw_text or "（空）"}'
             for page in batch_pages:
                 summary['failed'] += 1
@@ -515,6 +518,9 @@ def optimize_pages(
                     on_page_error(page, str(exc), detail)
             continue
         except Exception as exc:
+            if cancelled and cancelled():
+                summary['cancelled'] = True
+                break
             full = str(exc)
             short = full.split('\n\n', 1)[0]
             for page in batch_pages:

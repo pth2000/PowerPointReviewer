@@ -19,10 +19,11 @@
 - `presentation/com.py` 集中管理 COM 初始化、运行实例枚举和进程号查询。
 - `presentation/control.py` 的 `PresentationControl` 供普通播放和录制共用。
 - `presentation/session.py` 管理放映会话及本次打开的临时文稿。
-- `presentation/playback.py` 协调普通朗读与放映之间的联动。
+- `presentation/slideshow.py` 监听放映启停、换页与页内点击动画，支持同步播放与悬浮条跟随。
+- `presentation/playback.py` 协调普通朗读与放映之间的联动，并在后台线程启动放映会话。
 
 ## 资源与界面
 
 原生库通过 `app.paths.resource_root()` 定位，兼容源码运行和 PyInstaller 的内置资源目录；用户配置、历史记录与缓存仍使用 `app.paths` 中的数据目录定义。
 
-主题、图标、文件拖入和控件状态辅助模块位于 `ui/`。新增代码按职责直接导入对应模块。
+主题、图标、悬浮控制条、文件拖入和控件状态辅助模块位于 `ui/`。新增代码按职责直接导入对应模块。

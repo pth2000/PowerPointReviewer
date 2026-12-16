@@ -9,11 +9,11 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QThread, Signal
+from PySide6.QtCore import QObject, Qt, QThread, Signal
 
 from app.presentation import window_target
 from app.video.mux import MuxCancelled
-from app.video.narration import AUDIO_BIT_RATE, NarrationEncoder
+from app.video.narration import AUDIO_BIT_RATE, NarrationEncoder, release_narration_encoder
 from app.video.native_media import ensure_native_media_available, join_narration, probe_media
 from app.video.obs_runtime import ObsRuntime, check_obs_version, find_obs, wait_saved
 from app.video.timeline import SAMPLE_RATE
@@ -410,15 +410,20 @@ class ObsVideoRecording(QObject):
                 self.state = 'narration'
                 self.phase.emit('正在准备视频配音…')
                 self.encoder = NarrationEncoder(self.timeline, self.workspace / 'narration.m4a', self)
-                self.encoder.finished.connect(self._join)
-                self.encoder.failed.connect(self._finish)
-                self.encoder.cancelled.connect(self._finish)
+                self.encoder.finished.connect(self._join, Qt.ConnectionType.QueuedConnection)
+                self.encoder.failed.connect(self._finish, Qt.ConnectionType.QueuedConnection)
+                self.encoder.cancelled.connect(self._finish, Qt.ConnectionType.QueuedConnection)
                 self.encoder.start()
             except Exception as exc:
                 logger.exception('OBS 录制后准备配音失败')
                 self._finish(str(exc))
 
+    def _release_encoder(self):
+        encoder, self.encoder = self.encoder, None
+        release_narration_encoder(encoder)
+
     def _join(self, audio):
+        self._release_encoder()
         if self.stopping:
             self._finish()
             return
@@ -443,6 +448,7 @@ class ObsVideoRecording(QObject):
     def _finish(self, error=''):
         if self.state == 'done':
             return
+        self._release_encoder()
         if error and self.worker and self.worker.raw:
             # 已完成的长录像不因后续配音编码/合并失败而丢失。
             try:
@@ -450,7 +456,10 @@ class ObsVideoRecording(QObject):
                 self.worker.raw.replace(recovery / ('recording' + self.worker.raw.suffix))
                 audio = self.workspace / 'narration.m4a'
                 if audio.is_file() and audio.stat().st_size:
-                    audio.replace(recovery / 'narration.m4a')
+                    try:
+                        audio.replace(recovery / 'narration.m4a')
+                    except OSError:
+                        logger.warning('无法移动 OBS 配音文件到恢复目录', exc_info=True)
                 error += f' 已录制画面保留在：{recovery}'
             except OSError:
                 logger.warning('无法移动 OBS 录像，保留原目录以便取回', exc_info=True)

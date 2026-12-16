@@ -39,11 +39,13 @@ class AudioReviewTask(QThread):
                     text = str(job['spoken_text'])
                     if text.strip():
                         options = engine.get_current_option_values()
-                        cancellation = ({'cancelled': self.isInterruptionRequested,
-                                         'sentence_cache_dir': paths.AUDIO_CACHE_DIR,
-                                         'force_sentence_regeneration': True}
-                                        if options.get('sentence_mode') == SENTENCE_MODE else {})
-                        engine.save_file(text, str(base), **cancellation)
+                        save_kwargs = {'cancelled': self.isInterruptionRequested}
+                        if options.get('sentence_mode') == SENTENCE_MODE:
+                            save_kwargs.update({
+                                'sentence_cache_dir': paths.AUDIO_CACHE_DIR,
+                                'force_sentence_regeneration': True,
+                            })
+                        engine.save_file(text, str(base), **save_kwargs)
                     else:
                         AudioGenerationTask._write_silence(base, base.suffix.lstrip('.'))
                 decoded = prefix.with_suffix('.decoded.wav')
@@ -65,5 +67,7 @@ class AudioReviewTask(QThread):
         except InterruptedError:
             pass
         except Exception as exc:
+            if self.isInterruptionRequested():
+                return
             get_logger().exception('片段配音处理失败')
             self.failed.emit(str(exc))

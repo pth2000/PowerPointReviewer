@@ -61,6 +61,7 @@ class Page(QWidget):
         self.playCardWidget_3 = self.CardWidget_4
         self.playCardWidget_3.return_button = self.playButton
         self.page_turn_card = self.CardWidget_5
+        self.compact_mode_card = self.CardWidget_4
         self.hotkey_card = self.CardWidget_4
         self.audio_review_card = self.CardWidget_5
         self.ai_studio_card = self.CardWidget_4
@@ -383,14 +384,14 @@ class OnboardingTests(QtTestCase):
         self.window.switchTo(self.window.setting_interface)
         self.window.setting_interface.advanced_guide_requested.emit()
         page, settings, tools = self.window.ppt_r, self.window.setting_interface, self.window.tools_interface
-        destinations = (page, page, page, settings, settings, settings, settings, settings,
+        destinations = (page, page, page, settings, settings, settings, settings, settings, settings,
                         tools, tools, tools, tools, tools, tools)
         targets = (page.getFileButton.parentWidget(), page.playing_script_preview, page.playbackOverview,
                    settings.auto_generate_audio_switch.parentWidget(), settings.script_comments_switch.parentWidget(),
                    settings.dynamic_option_widgets['sentence_mode'].parentWidget(),
-                   settings.page_turn_card, settings.hotkey_card, tools.audio_review_card,
-                   tools.ai_studio_card, tools.script_export_card, tools.audio_export_card,
-                   tools.video_export_card, tools.project_package_card)
+                   settings.page_turn_card, settings.compact_mode_card, settings.hotkey_card,
+                   tools.audio_review_card, tools.ai_studio_card, tools.script_export_card,
+                   tools.audio_export_card, tools.video_export_card, tools.project_package_card)
         self.window.resize(760, 560)
         for index, step in enumerate(self.guide.ADVANCED_STEPS):
             self.settle()

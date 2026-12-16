@@ -48,6 +48,8 @@ def parse_chinese_number(text: str):
         return value
 
     head, _, tail = text.partition('十')
+    if (head and head not in _CN_DIGITS) or (tail and tail not in _CN_DIGITS):
+        return None
     tens = _CN_DIGITS[head] if head else 1
     ones = _CN_DIGITS[tail] if tail else 0
     return tens * 10 + ones
@@ -85,8 +87,9 @@ def parse_pptx(path: Path) -> ScriptData:
     notes = {}
     for index, slide in enumerate(presentation.slides, start=1):
         text = ''
-        for note in slide.notes_slide.notes_text_frame.paragraphs:
-            text += note.text + '\n'
+        if slide.has_notes_slide and slide.notes_slide.notes_text_frame is not None:
+            for note in slide.notes_slide.notes_text_frame.paragraphs:
+                text += note.text + '\n'
         notes[index] = text
 
     filled = sum(1 for value in notes.values() if value.strip())
@@ -148,7 +151,7 @@ def _parse_docx_text(document) -> ScriptData:
 
         page = parse_page_number(text)
         # 标题样式表达了结构边界；没有显式页码时按出现顺序分配下一页。
-        is_heading = str(paragraph.style.name or '').lower().startswith('heading')
+        is_heading = str(getattr(paragraph.style, 'name', '') or '').lower().startswith('heading')
         if page is None and is_heading:
             page = (max(notes) if notes else 0) + 1
 

@@ -154,6 +154,8 @@ class PresentationMonitor(QObject):
         self.task.start()
 
     def _checked(self, result):
+        if self._closing:
+            return
         epoch, stamp, data, link = result
         if epoch != self.epoch or not self.can_check():
             self._pending = True
@@ -196,3 +198,10 @@ class PresentationMonitor(QObject):
             self._closing = False
             return False
         return True
+
+    def resume(self):
+        """取消退出后恢复监听，并在存在待检查变更时补一次探测。"""
+        self._closing = False
+        if self._pending and self.path and self.can_check():
+            self.timer.start(0)
+

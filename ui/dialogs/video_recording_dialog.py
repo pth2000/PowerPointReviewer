@@ -32,7 +32,6 @@ from qfluentwidgets import (
     InfoBarIcon,
     InfoLevel,
     LineEdit,
-    PlainTextEdit,
     PrimaryPushButton,
     ProgressBar,
     PushButton,
@@ -65,7 +64,7 @@ from app.video.settings import (
 from app.video.timeline import SUPPORTED_FRAME_RATES, VideoTimeline
 from app.workspaces import TemporaryWorkspace
 from ui import icons, theme
-from ui.dialogs.base import ThemedDialog
+from ui.dialogs.base import ThemedDialog, show_error_details
 from ui.dialogs.window_target_dialog import WindowTargetDialog
 from ui.scrolling import configure_reading_scroll
 
@@ -343,12 +342,13 @@ class VideoRecordingDialog(ThemedDialog):
             QUrl.fromLocalFile(str(Path(self.completed).parent))))
         row.addWidget(self.folder_button)
         row.addStretch(1)
-        self.close_button = PushButton('关闭', self)
+        self.close_button = PushButton('取消录制', self)
+        self.close_button.setMinimumWidth(88)
         self.close_button.clicked.connect(self.reject)
+        self.close_button.hide()
         row.addWidget(self.close_button)
         self.start_button = PrimaryPushButton('开始录制', self)
         self.start_button.setMinimumWidth(112)
-        self.close_button.setMinimumWidth(88)
         self.start_button.clicked.connect(self.start)
         row.addWidget(self.start_button)
         root.addLayout(row)
@@ -908,9 +908,10 @@ class VideoRecordingDialog(ThemedDialog):
         self.container_combo.setEnabled(not busy)
         self.subtitle_checkbox.setEnabled(not busy)
         self._selection_changed()
+        self.close_button.setVisible(busy)
         self.close_button.setEnabled(True)
-        cancel_text = '取消导出' if self.mode == 'native' else '取消录制'
-        self.close_button.setText(cancel_text if busy else '关闭')
+        if busy:
+            self.close_button.setText('取消导出' if self.mode == 'native' else '取消录制')
         if busy:
             self.error_details = ''
             self.details_button.hide()
@@ -1298,20 +1299,7 @@ class VideoRecordingDialog(ThemedDialog):
     def _show_error_details(self):
         if not self.error_details:
             return
-        dialog = ThemedDialog(self)
-        dialog.setWindowTitle('导出检查结果')
-        dialog.resize(680, 440)
-        layout = QVBoxLayout(dialog)
-        detail = PlainTextEdit(dialog)
-        configure_reading_scroll(detail)
-        detail.setReadOnly(True)
-        detail.setPlainText(self.error_details)
-        layout.addWidget(detail)
-        close_button = PushButton('关闭', dialog)
-        close_button.clicked.connect(dialog.accept)
-        layout.addWidget(close_button, alignment=Qt.AlignmentFlag.AlignRight)
-        dialog.exec()
-        dialog.deleteLater()
+        show_error_details(self, self.error_details, title='导出检查结果')
 
     def _cancelled(self):
         self._cleanup()

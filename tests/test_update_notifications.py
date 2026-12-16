@@ -5,13 +5,14 @@ import time
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
-from PySide6.QtTest import QTest
+from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QWidget
 from qfluentwidgets import PushButton
+from qt_test_case import QtTestCase
 from test_sync_playback import SyncPlaybackFixture
 
 from app.settings_store import AppSettings
-from tasks.update_task import UpdateCheckTask
+from tasks.update_task import UpdateCheckTask, UpdateDownloadTask
 
 
 class UpdateNotificationTests(SyncPlaybackFixture):
@@ -190,3 +191,114 @@ class UpdateNotificationTests(SyncPlaybackFixture):
                    side_effect=[RuntimeError('连接失败'), manager]):
             task.run()
         self.assertEqual(results, [('available', self.info)])
+
+    def test_interrupted_update_check_suppresses_unmanaged_and_error_signals(self):
+        for source_count, side_effect in ((0, None), (1, RuntimeError('网络中断'))):
+            with self.subTest(source_count=source_count):
+                task = UpdateCheckTask()
+                results = []
+                task.checked.connect(lambda *args: results.append(args))
+                with patch.object(task, 'isInterruptionRequested', return_value=True), \
+                     patch('tasks.update_task.updater.source_count', return_value=source_count), \
+                     patch('tasks.update_task.updater.create_manager', side_effect=side_effect):
+                    task.run()
+                self.assertEqual(results, [])
+
+    def test_downloaded_update_defers_apply_through_window_close_and_handles_veto_or_failure(self):
+        from PySide6.QtCore import QCoreApplication, QEvent
+
+        from app.audio.playback import PlaybackBus
+        from app.project.model import ProjectSession
+        from app.window import Window
+        from tts_engine import TTSEngine
+        from ui import theme
+
+        engine = TTSEngine()
+        engine.set_mode('edge')
+        ctx = NS(version='1.9.0', updated_to='', tts_engine=engine, app_settings=AppSettings(),
+                 project=ProjectSession(), config=Mock(), playback_bus=PlaybackBus(),
+                 hotkeys=Mock(), slideshow_watcher=Mock())
+        with patch('app.paths.ensure_runtime_dirs'), \
+             patch.object(engine, 'get_voices_list', return_value=['zh-CN-XiaoxiaoNeural']), \
+             patch('ui.theme.available_fonts', return_value=(('', theme.DEFAULT_FONT_LABEL),)):
+            root = Window(ctx)
+
+        def cleanup():
+            root.ppt_r.presentation_monitor.shutdown()
+            root.compact_bar.prepare_shutdown()
+            root.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+        self.addCleanup(cleanup)
+        root.show()
+        settings = root.setting_interface
+
+        # 1) 用户在未保存提示中取消关闭：不得调用 wait_exit_then_apply_updates，且恢复按钮与待装状态。
+        manager = Mock()
+        with patch('ui.pages.settings_page.updater.create_manager', return_value=manager), \
+             patch.object(settings, 'prompt_unsaved_changes', return_value=False):
+            settings.on_update_downloaded(self.info, '')
+        manager.wait_exit_then_apply_updates.assert_not_called()
+        self.assertIsNone(settings._pending_update_info)
+        self.assertTrue(settings.versionPrimaryPushButton.isEnabled())
+        self.assertTrue(root.isVisible())
+
+        # 2) apply_pending_update 失败：取消关闭、恢复按钮并提示错误，窗口保持打开。
+        failing_manager = Mock()
+        failing_manager.wait_exit_then_apply_updates.side_effect = RuntimeError('安装器不可用')
+        with patch('ui.pages.settings_page.updater.create_manager', return_value=failing_manager), \
+             patch.object(settings, 'create_error_info_bar') as show_error:
+            settings.on_update_downloaded(self.info, '')
+        show_error.assert_called_once()
+        self.assertIsNone(settings._pending_update_info)
+        self.assertTrue(settings.versionPrimaryPushButton.isEnabled())
+        self.assertTrue(root.isVisible())
+
+        # 3) 正常确认退出：先关闭文件监听，再交由 Velopack 安装并刷新配置完成退出。
+        order = []
+        ok_manager = Mock()
+        ok_manager.wait_exit_then_apply_updates.side_effect = lambda info: order.append(('apply', info))
+        ctx.config.flush.side_effect = lambda: order.append(('flush', None))
+
+        def shutdown_monitor():
+            order.append(('monitor_shutdown', None))
+            return True
+
+        with patch('ui.pages.settings_page.updater.create_manager', return_value=ok_manager), \
+             patch.object(root.ppt_r.presentation_monitor, 'shutdown', side_effect=shutdown_monitor):
+            settings.on_update_downloaded(self.info, '')
+        self.assertEqual(order, [('monitor_shutdown', None), ('apply', self.info), ('flush', None)])
+        self.assertFalse(root.isVisible())
+
+
+class UpdateDownloadTaskTests(QtTestCase):
+    def test_download_task_handles_cancellable_and_raw_managers(self):
+        info = NS(TargetFullRelease=NS(FileName='App.nupkg'))
+
+        cancel_mgr = Mock()
+        cancel_mgr.supports_cancel = True
+        cancel_mgr.download_updates.side_effect = InterruptedError('cancelled')
+        task1 = UpdateDownloadTask(info)
+        spy1 = QSignalSpy(task1.downloaded)
+        with patch('tasks.update_task.updater.create_manager', return_value=cancel_mgr):
+            task1.run()
+        self.assertEqual(spy1.count(), 0)
+        self.assertIn('cancelled', cancel_mgr.download_updates.call_args.kwargs)
+
+        class _RawManager:
+            def __init__(self):
+                self.called = False
+
+            def download_updates(self, target_info, progress_callback=None):
+                self.called = True
+                if progress_callback:
+                    progress_callback(100)
+
+        raw_mgr = _RawManager()
+        task2 = UpdateDownloadTask(info)
+        spy2 = QSignalSpy(task2.downloaded)
+        with patch('tasks.update_task.updater.create_manager', return_value=raw_mgr):
+            task2.run()
+        self.assertTrue(raw_mgr.called)
+        self.assertEqual(spy2.count(), 1)
+        self.assertEqual(spy2.at(0)[1], '')

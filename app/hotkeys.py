@@ -190,12 +190,13 @@ class HotkeyManager(QObject, QAbstractNativeEventFilter):
         for hotkey_id in list(self._actions):
             self._user32.UnregisterHotKey(None, hotkey_id)
         self._actions.clear()
+        if self._filter_installed:
+            app = QCoreApplication.instance()
+            if app is not None:
+                app.removeNativeEventFilter(self)
+            self._filter_installed = False
         # 热键 ID 只需在注册期间唯一，复位可避免长期运行后超出系统上限
         self._next_id = 1
-
-    def is_active(self) -> bool:
-        """返回当前是否有热键处于注册状态。"""
-        return bool(self._actions)
 
     def nativeEventFilter(self, event_type, message):
         if event_type != b'windows_generic_MSG':

@@ -16,70 +16,125 @@ _standalone_app = None
 EDGE_SAMPLE_RATE = 24000
 
 
-def decode_edge_wav(path):
-    # 模块在 Edge 启用留白时加载；不需要音频设备，也不播放音频。
+def _ensure_qt_app():
     global _standalone_app
     if QCoreApplication.instance() is None:
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError('音频处理组件尚未初始化，请重启程序后重试。')
         _standalone_app = QCoreApplication([])
 
+
+def decode_pcm(
+    source,
+    *,
+    sample_rate,
+    channels,
+    on_chunk,
+    timeout_ms,
+    timeout_message,
+    cancelled=None,
+    poll_interval_ms=100,
+    invalid_message='无法读取这段音频，请重新生成后再试。',
+    incomplete_message='无法准备这段音频。',
+    cancelled_message='已取消',
+    error_prefix='',
+):
+    """在当前线程用 Qt 同步解码音频并流式回调 PCM16 数据，确保 QObject 同线程销毁。"""
+    _ensure_qt_app()
+    if cancelled is not None and cancelled():
+        raise InterruptedError(cancelled_message)
+
     loop = QEventLoop()
     decoder = QAudioDecoder(loop)
     timer = QTimer(loop)
     timer.setSingleShot(True)
+    poll = QTimer(loop) if cancelled is not None else None
     output_format = QAudioFormat()
-    # Edge 服务的原始音频为 24 kHz 单声道；明确输出 PCM16。
-    output_format.setSampleRate(EDGE_SAMPLE_RATE)
-    output_format.setChannelCount(1)
+    output_format.setSampleRate(sample_rate)
+    output_format.setChannelCount(channels)
     output_format.setSampleFormat(QAudioFormat.SampleFormat.Int16)
     decoder.setAudioFormat(output_format)
-    pcm = bytearray()
-    errors = []
+    errors, completed = [], []
 
     def fail(message):
-        errors.append(message)
+        errors.append(str(message or '').strip() or invalid_message)
+        decoder.stop()
         loop.quit()
 
     def receive():
+        if errors or (cancelled is not None and cancelled()):
+            return
         try:
             buffer = decoder.read()
             if not buffer.isValid() or buffer.format() != output_format:
-                raise RuntimeError('无法处理这段配音，请重新生成后重试。')
-            pcm.extend(bytes(buffer.constData()))
+                raise RuntimeError(invalid_message)
+            on_chunk(bytes(buffer.constData()))
         except Exception as exc:
             fail(str(exc))
+
+    def finish():
+        completed.append(True)
+        loop.quit()
 
     def on_error(error):
         if error != QAudioDecoder.Error.NoError:
             fail(decoder.errorString())
 
     decoder.bufferReady.connect(receive)
-    decoder.finished.connect(loop.quit)
+    decoder.finished.connect(finish)
     decoder.error.connect(on_error)
-    timer.timeout.connect(lambda: fail('音频解码超时，请重试。'))
+    timer.timeout.connect(lambda: fail(timeout_message))
+    if poll is not None:
+        poll.timeout.connect(lambda: loop.quit() if cancelled() else None)
     try:
-        decoder.setSource(QUrl.fromLocalFile(str(Path(path).resolve())))
-        timer.start(30000)
+        decoder.setSource(QUrl.fromLocalFile(str(Path(source).resolve())))
+        timer.start(timeout_ms)
+        if poll is not None:
+            poll.start(poll_interval_ms)
         decoder.start()
-        if not errors:
+        if not errors and not completed and not (cancelled is not None and cancelled()):
             loop.exec()
-        if errors:
-            raise RuntimeError('Edge 配音处理失败：' + errors[0])
-        if not pcm or len(pcm) % 2:
-            raise RuntimeError('Edge 配音不完整，请重新生成后重试。')
-        output = BytesIO()
-        with wave.open(output, 'wb') as writer:
-            writer.setnchannels(1)
-            writer.setsampwidth(2)
-            writer.setframerate(EDGE_SAMPLE_RATE)
-            writer.writeframes(pcm)
-        return output.getvalue()
     finally:
         timer.stop()
+        if poll is not None:
+            poll.stop()
         decoder.stop()
-        # 解码器、计时器和事件循环必须在创建它们的生成线程内销毁。
+        # 解码器、计时器和事件循环必须在创建它们的线程内销毁。
         delete(loop)
+    if cancelled is not None and cancelled():
+        raise InterruptedError(cancelled_message)
+    if errors:
+        raise RuntimeError(error_prefix + errors[0])
+    if not completed:
+        raise RuntimeError(incomplete_message)
+
+
+def decode_edge_wav(path, cancelled=None):
+    # 模块在 Edge 启用留白时加载；不需要音频设备，也不播放音频。
+    pcm = bytearray()
+    # Edge 服务的原始音频为 24 kHz 单声道；明确输出 PCM16。
+    decode_pcm(
+        path,
+        sample_rate=EDGE_SAMPLE_RATE,
+        channels=1,
+        on_chunk=pcm.extend,
+        timeout_ms=30000,
+        timeout_message='音频解码超时，请重试。',
+        cancelled=cancelled,
+        invalid_message='无法处理这段配音，请重新生成后重试。',
+        incomplete_message='Edge 配音不完整，请重新生成后重试。',
+        cancelled_message='配音生成已停止',
+        error_prefix='Edge 配音处理失败：',
+    )
+    if not pcm or len(pcm) % 2:
+        raise RuntimeError('Edge 配音不完整，请重新生成后重试。')
+    output = BytesIO()
+    with wave.open(output, 'wb') as writer:
+        writer.setnchannels(1)
+        writer.setsampwidth(2)
+        writer.setframerate(EDGE_SAMPLE_RATE)
+        writer.writeframes(pcm)
+    return output.getvalue()
 
 
 def decode_wav(source, target, cancelled=lambda: False, *, normalize=False):
@@ -94,57 +149,28 @@ def decode_wav(source, target, cancelled=lambda: False, *, normalize=False):
                 return
         except (OSError, RuntimeError):
             pass
-    decoder = QAudioDecoder()
-    audio_format = QAudioFormat()
-    audio_format.setSampleRate(48000)
-    audio_format.setChannelCount(1)
-    audio_format.setSampleFormat(QAudioFormat.SampleFormat.Int16)
-    decoder.setAudioFormat(audio_format)
-    loop, timer, poll = QEventLoop(), QTimer(), QTimer()
-    timer.setSingleShot(True)
-    errors, completed = [], []
-    writer = wave.open(str(target), 'wb')
-    writer.setnchannels(1)
-    writer.setsampwidth(2)
-    writer.setframerate(48000)
-
-    def fail(message):
-        errors.append(message)
-        loop.quit()
-
-    def read():
-        buffer = decoder.read()
-        if buffer.isValid() and buffer.format() == audio_format:
-            writer.writeframesraw(bytes(buffer.constData()))
-        else:
-            fail('无法读取这段音频，请重新生成后再试。')
-
-    def finish():
-        completed.append(True)
-        loop.quit()
-
-    decoder.bufferReady.connect(read)
-    decoder.finished.connect(finish)
-    decoder.error.connect(lambda _code: fail(decoder.errorString()))
-    timer.timeout.connect(lambda: fail('音频准备超时，请重试。'))
-    poll.timeout.connect(lambda: loop.quit() if cancelled() else None)
     try:
-        decoder.setSource(QUrl.fromLocalFile(str(source.resolve())))
-        timer.start(60000)
-        poll.start(100)
-        decoder.start()
-        if not errors and not completed and not cancelled():
-            loop.exec()
-    finally:
-        timer.stop()
-        poll.stop()
-        decoder.stop()
-        writer.close()
-    if cancelled():
-        raise InterruptedError('已取消')
-    if errors or not completed:
-        raise RuntimeError(errors[0] if errors else '无法准备这段音频。')
-    content = target.read_bytes()
-    _read_wav(content)
-    if read_captions(source):
-        target.write_bytes(transfer_captions(source, content))
+        with wave.open(str(target), 'wb') as writer:
+            writer.setnchannels(1)
+            writer.setsampwidth(2)
+            writer.setframerate(48000)
+            decode_pcm(
+                source,
+                sample_rate=48000,
+                channels=1,
+                on_chunk=writer.writeframesraw,
+                timeout_ms=60000,
+                timeout_message='音频准备超时，请重试。',
+                cancelled=cancelled,
+                poll_interval_ms=100,
+                invalid_message='无法读取这段音频，请重新生成后再试。',
+                incomplete_message='无法准备这段音频。',
+                cancelled_message='已取消',
+            )
+        content = target.read_bytes()
+        _read_wav(content)
+        if read_captions(source):
+            target.write_bytes(transfer_captions(source, content))
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise

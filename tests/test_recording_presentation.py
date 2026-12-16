@@ -81,6 +81,17 @@ class PresentationTests(unittest.TestCase):
         self.assertEqual(self.show.View.Slide.SlideIndex, 1)
         self.assertFalse(self.adapter.is_active())
 
+    def test_dying_powerpoint_show_window_without_presentation_is_not_active(self):
+        dying = Mock(_oleobj_=object(), IsFullScreen=True)
+        type(dying).Presentation = property(
+            lambda _obj: (_ for _ in ()).throw(RuntimeError('There is currently no slide show view'))
+        )
+        self.show._oleobj_ = dying._oleobj_
+        windows = Mock(Count=1)
+        windows.Item.return_value = dying
+        self.adapter.application = NS(SlideShowWindows=windows)
+        self.assertFalse(self.adapter.is_active())
+
     def test_slide_change_skips_remaining_clicks(self):
         self.adapter.begin(1)
         self.adapter.advance(2, 1)
@@ -360,6 +371,17 @@ class PresentationTests(unittest.TestCase):
         self.adapter.begin(1)
         self.adapter.restore()
         self.assertEqual(writes, [1, 2])
+
+    def test_undone_auto_animation_resets_on_begin_and_is_detected_during_advance(self):
+        self.view.GetClickIndex.return_value = -1
+        self.adapter.begin(1)
+        self.view.GotoClick.assert_called_with(0)
+        self.assertEqual(self.adapter.click_index, 0)
+
+        # 录制中若手动按向上翻将自动动画撤回至 -1，必须识别为位置变更而不是当成 0 继续错位推进。
+        self.view.GetClickIndex.return_value = -1
+        with self.assertRaisesRegex(RuntimeError, '点击位置已改变'):
+            self.adapter.advance(1, 1)
 
 
 class NativeGetterTests(unittest.TestCase):

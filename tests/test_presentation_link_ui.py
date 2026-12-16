@@ -235,6 +235,7 @@ class LinkInterfaceTests(QtTestCase):
                             self.qt.processEvents()
                         self.assertEqual(self.page.importCardWidget.height(), 80)
                         self.assertFalse(hasattr(self.page, 'presentation_link_panel'))
+                        self.assertEqual(self.page.open_ppt_action.isEnabled(), linked)
                         self.assertEqual(self.page.getFileButton.visibleRegion().boundingRect(),
                                          self.page.getFileButton.rect())
         finally:
@@ -409,6 +410,41 @@ class LinkInterfaceTests(QtTestCase):
         self.assertTrue(self.page.is_restricted())
         self.assertIn('受限模式', self.page.statusLabel.text())
         self.assertFalse(self.page.can_sync_playback())
+        self.assertFalse(self.page.open_ppt_action.isEnabled())
+
+    def test_open_ppt_menu_action_opens_linked_file_and_handles_missing_or_failed_launch(self):
+        from PySide6.QtCore import QUrl
+
+        self.page.refresh_presentation_state()
+        self.assertIn(self.page.open_ppt_action, self.page.file_button_menu.actions())
+        self.assertTrue(self.page.open_ppt_action.isEnabled())
+
+        with patch('ui.pages.reviewer_page.QDesktopServices.openUrl', return_value=True) as open_url:
+            self.page.open_ppt_action.trigger()
+        open_url.assert_called_once_with(QUrl.fromLocalFile(str(self.source.resolve())))
+
+        with patch('ui.pages.reviewer_page.QDesktopServices.openUrl', return_value=False) as open_url, \
+             patch.object(self.page, 'create_error_info_bar') as error_bar:
+            self.page.open_ppt_action.trigger()
+        open_url.assert_called_once()
+        error_bar.assert_called_once()
+
+        # 准备放映期间临时禁用“打开 PPT”，避免与后台拉起冲突。
+        self.page.playback_show.preparing = True
+        self.page.refresh_presentation_state()
+        self.assertFalse(self.page.open_ppt_action.isEnabled())
+        self.page.playback_show.preparing = False
+        self.page.refresh_presentation_state()
+        self.assertTrue(self.page.open_ppt_action.isEnabled())
+
+        # 文件被删除后触发动作会刷新状态并给出提示，不调用系统打开。
+        self.source.unlink()
+        with patch('ui.pages.reviewer_page.QDesktopServices.openUrl') as open_url, \
+             patch.object(self.page, 'create_warning_info_bar') as warn_bar:
+            self.page.open_presentation_file()
+        open_url.assert_not_called()
+        warn_bar.assert_called_once()
+        self.assertFalse(self.page.open_ppt_action.isEnabled())
 
     def test_different_content_requires_confirmation_and_bad_page_count_is_rejected(self):
         from ui.dialogs.presentation_link_dialog import PresentationLinkDialog
@@ -448,7 +484,9 @@ class LinkedSlideshowTests(unittest.TestCase):
 
     def test_unrelated_document_events_do_not_move_audio_position(self):
         watcher = NS(source_path=Path('linked.pptx').resolve(), show_began=Mock(),
-                     slide_changed=Mock(), show_ended=Mock())
+                     _had_show=False, _end_probe_timer=Mock(), _last_slide=None,
+                     _last_click=None, _click_base=0, _handle_view_event=Mock(),
+                     _handle_show_end_event=Mock())
         handler = slideshow._make_handler(watcher)()
         wrong = NS(Presentation=NS(FullName='wrong.pptx'), View=NS(CurrentShowPosition=2))
         selected = NS(Presentation=NS(FullName=str(watcher.source_path)), View=NS(CurrentShowPosition=3))
@@ -456,14 +494,14 @@ class LinkedSlideshowTests(unittest.TestCase):
         handler.OnSlideShowNextSlide(wrong)
         handler.OnSlideShowEnd(wrong.Presentation)
         watcher.show_began.emit.assert_not_called()
-        watcher.slide_changed.emit.assert_not_called()
-        watcher.show_ended.emit.assert_not_called()
+        watcher._handle_view_event.assert_not_called()
+        watcher._handle_show_end_event.assert_not_called()
         handler.OnSlideShowBegin(selected)
         handler.OnSlideShowNextSlide(selected)
         handler.OnSlideShowEnd(selected.Presentation)
         watcher.show_began.emit.assert_called_once()
-        watcher.slide_changed.emit.assert_called_once_with(3)
-        watcher.show_ended.emit.assert_called_once()
+        watcher._handle_view_event.assert_called_once_with(selected.View, schedule_probe=True)
+        watcher._handle_show_end_event.assert_called_once()
 
 
 if __name__ == '__main__':

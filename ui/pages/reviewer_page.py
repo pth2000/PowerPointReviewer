@@ -4,16 +4,20 @@ import copy
 import ctypes
 import json
 import re
+import time
 from collections import deque
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QSignalBlocker, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
-from PySide6.QtWidgets import QFileDialog, QSizePolicy, QWidget
+from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QSizePolicy, QWidget
 from qfluentwidgets import (
     Action,
+    CaptionLabel,
     FluentIcon,
     HyperlinkLabel,
+    IndeterminateProgressRing,
     InfoBar,
     InfoBarPosition,
     InfoLevel,
@@ -46,6 +50,7 @@ from app.project.history import MissingAudioError
 from app.project.model import ProjectSession, UnavailableReason
 from tasks.audio_generation_task import AudioGenerationTask
 from ui import icons, theme
+from ui.compact_bar import CompactPlaybackState
 from ui.dialogs.animation_check_dialog import AnimationCheckDialog
 from ui.dialogs.audio_review_dialog import AudioReviewDialog
 from ui.dialogs.edit_mark_dialog import EditMarkMessageBox
@@ -115,6 +120,12 @@ class PPTReviewer(QWidget, Ui_mainwindow):
     countdown_preferences_changed = Signal(bool, int)
     playback_preferences_lock_changed = Signal(bool)
     audio_changed = Signal()
+    playback_state_changed = Signal()
+    playback_progress_changed = Signal(float)
+    slideshow_playback_started = Signal()
+    slideshow_playback_ended = Signal()
+    external_slideshow_started = Signal()
+    external_slideshow_ended = Signal()
     minimum_home_height_changed = Signal(int)
 
     # 仅接受“页码_序号”命名的正文音频，避免倒计时或试听文件混入播放列表。
@@ -133,6 +144,7 @@ class PPTReviewer(QWidget, Ui_mainwindow):
                               (self.verticalLayout_6, self.SubtitleLabel_2)):
             layout.setSpacing(theme.PAGE_CARD_SPACING)
             theme.space_page_section(layout, title)
+        self._setup_playback_header()
         self.infoPushButton = self.playbackOverview.statistics_button
         self._overview_key = None
         self.playbackOverview.page_requested.connect(
@@ -198,7 +210,14 @@ class PPTReviewer(QWidget, Ui_mainwindow):
         self._playback_preferences_locked = False
         self._audio_only_playback = False
         self._advancing_show = False
+        self._pending_self_click: tuple[int, int, float] | None = None
+        self._pre_auto_animation_page: int | None = None
+        self._launch_click_guard_until: float = 0.0
         self._confirming_generation = False
+        self._compact_notifier = None
+        self._compact_mode_active = False
+        self._external_show_active = False
+        self._followed_empty_page: int | None = None
 
         self.partingIconWidget.setIcon(icons.SystemIcon.LIST)
         self.fileIconWidget.setIcon(icons.SystemIcon.FOLDER)
@@ -232,6 +251,10 @@ class PPTReviewer(QWidget, Ui_mainwindow):
             Action(icons.SystemIcon.HISTORY, '历史记录列表', triggered=self.show_session_history_dialog))
         # 上半部分导入新内容，分隔线下方的操作只作用于当前讲稿。
         self.file_button_menu.addSeparator()
+        self.open_ppt_action = Action(
+            icons.FluentSystemIcon.SLIDES, '打开 PPT', triggered=self.open_presentation_file)
+        self.open_ppt_action.setToolTip('在演示软件中打开当前关联的 PPT')
+        self.file_button_menu.addAction(self.open_ppt_action)
         self.update_ppt_action = Action(
             icons.SystemIcon.UPDATE, '更新 PPT 讲稿', triggered=self.update_ppt_notes)
         self.file_button_menu.addAction(self.update_ppt_action)
@@ -276,18 +299,67 @@ class PPTReviewer(QWidget, Ui_mainwindow):
         self.playback_show.ready.connect(self._playback_show_ready)
         self.playback_show.failed.connect(self._playback_prepare_failed)
         self.playback_show.restart_required.connect(self._playback_restart_required)
+        self.playback_show.workers_settled.connect(self.refresh_slideshow_watch)
 
         self.presentation_monitor = PresentationMonitor(self)
         self.presentation_monitor.change_detected.connect(self._notify_ppt_update)
         self.presentation_monitor.unchanged.connect(self._dismiss_ppt_update)
         self.presentation_monitor.comments_changed.connect(self._sync_ppt_comments)
         self.presentation_monitor.availability_changed.connect(self._poll_presentation)
-        self.presentation_monitor.can_check = lambda: bool(self.project.notes) and not self.is_busy()
+        self.presentation_monitor.can_check = (
+            lambda: bool(self.project.notes) and not self.is_busy()
+            and not getattr(self.window(), '_waiting_to_close', False)
+        )
         self.save_thread.finished.connect(self.presentation_monitor.poll)
 
         self.restore_preferences()
         self.check_import()
         self._refresh_home_minimum_height()
+
+    def open_presentation_file(self):
+        """调用系统关联程序打开当前已关联的 PPT 文稿。"""
+        source = self.project.presentation_path
+        if not source or not source.is_file() or source.suffix.lower() not in ('.ppt', '.pptx'):
+            self.refresh_presentation_state()
+            self.create_warning_info_bar('无法打开 PPT', '关联的 PPT 文件不存在，请重新导入或关联文稿。')
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(source.resolve()))):
+            self.create_error_info_bar(
+                '无法打开 PPT',
+                '未能调用系统程序打开该文稿，请检查是否已安装 PowerPoint 或 WPS 演示。',
+            )
+
+    def _setup_playback_header(self):
+        """将“播放控制”标题与放映准备状态标签放在同一固定高度行内，避免布局跳动与文字截断。"""
+        title_index = self.verticalLayout_6.indexOf(self.SubtitleLabel_2)
+        self.verticalLayout_6.removeWidget(self.SubtitleLabel_2)
+        self.playback_header_widget = QWidget(self.scrollAreaWidgetContents_3)
+        self.playback_header_widget.setFixedHeight(theme.PAGE_TITLE_HEIGHT)
+        header_layout = QHBoxLayout(self.playback_header_widget)
+        header_layout.setContentsMargins(0, 0, 0, 0)
+        header_layout.setSpacing(12)
+        self.SubtitleLabel_2.setParent(self.playback_header_widget)
+        header_layout.addWidget(self.SubtitleLabel_2, 0, Qt.AlignmentFlag.AlignVCenter)
+        header_layout.addStretch(1)
+
+        prep_hint = '正在连接或启动演示软件并准备放映，首次启动可能需要几秒钟，请稍候；也可点击停止取消。'
+        self.playback_status_widget = QWidget(self.playback_header_widget)
+        status_layout = QHBoxLayout(self.playback_status_widget)
+        status_layout.setContentsMargins(0, 0, 0, 0)
+        status_layout.setSpacing(6)
+        self.playback_status_ring = IndeterminateProgressRing(self.playback_status_widget, start=False)
+        self.playback_status_ring.setFixedSize(16, 16)
+        self.playback_status_ring.setStrokeWidth(2)
+        self.playback_status_ring.setToolTip(prep_hint)
+        self.playback_status_ring.installEventFilter(ToolTipFilter(self.playback_status_ring))
+        self.playback_status_label = CaptionLabel('正在准备 PPT 放映…', self.playback_status_widget)
+        self.playback_status_label.setToolTip(prep_hint)
+        self.playback_status_label.installEventFilter(ToolTipFilter(self.playback_status_label))
+        status_layout.addWidget(self.playback_status_ring, 0, Qt.AlignmentFlag.AlignVCenter)
+        status_layout.addWidget(self.playback_status_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.playback_status_widget.hide()
+        header_layout.addWidget(self.playback_status_widget, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.verticalLayout_6.insertWidget(title_index, self.playback_header_widget)
 
     def restore_preferences(self):
         """将已保存的分隔符和播放偏好恢复到主页控件。"""
@@ -633,6 +705,17 @@ class PPTReviewer(QWidget, Ui_mainwindow):
             self.IconInfoBadge.setIcon(icons.SystemIcon.INFO if restricted else FluentIcon.ACCEPT_MEDIUM)
             self.IconInfoBadge.setToolTip(hint if restricted else '')
             self.statusLabel.setToolTip(hint if restricted else '')
+        self.IndeterminateProgressBar.setVisible(self.save_thread.isRunning())
+        preparing = self.playback_show.preparing
+        self.open_ppt_action.setEnabled(available and not preparing)
+        self.playback_status_widget.setVisible(preparing)
+        if preparing:
+            if self.playback_status_ring.aniGroup.state() != self.playback_status_ring.aniGroup.State.Running:
+                self.playback_status_ring.start()
+            self.playback_header_widget.layout().activate()
+            self.playback_status_widget.layout().activate()
+        else:
+            self.playback_status_ring.stop()
         if not available:
             self.ctx.slideshow_watcher.stop()
         state = (bool(self.project.notes), available, str(self.project.presentation_path or ''),
@@ -738,6 +821,7 @@ class PPTReviewer(QWidget, Ui_mainwindow):
         """播放当前正文音频。"""
         if not self.is_play_notes:
             return
+        self._followed_empty_page = None
         if self.project.current_index < len(self.project.media_list):
             self._playing_sequence = True
             if self.playback_show.session and not self._audio_only_playback:
@@ -763,28 +847,40 @@ class PPTReviewer(QWidget, Ui_mainwindow):
         self.stop_audio()
         self.create_error_info_bar('配音无法播放', '请重新生成讲稿配音后重试')
 
-    def stop_audio(self):
+    def stop_audio(self, *, preserve_audio_only: bool = False):
         """停止全部播放器并保留当前正文索引。"""
         self._playing_sequence = False
+        self._pending_self_click = None
+        self._pre_auto_animation_page = None
+        self._launch_click_guard_until = 0.0
+        cleared_audio_only = False
+        if not preserve_audio_only and self._audio_only_playback:
+            self._audio_only_playback = False
+            cleared_audio_only = True
         self.countdown.stop()
         self.next_timer.stop()
         if self.playback_show.preparing:
             self.playback_show.cancel_preparation()
             self.getFileButton.setEnabled(True)
             self.refresh_presentation_state()
+            self.refresh_slideshow_watch()
+        elif cleared_audio_only:
+            self.refresh_slideshow_watch()
         self.player.stop()
         self._refresh_playing_script()
         self.ctx.playback_bus.request_stop(self)
 
     def reset_audio(self, *, align_show=True, remember_position=True):
         """停止播放并将正文索引重置到首段。"""
+        audio_only = self._audio_only_playback
+        self._followed_empty_page = None
         if remember_position:
             self._remember_navigation(0)
         self.stop_audio()
         self.project.current_index = 0
         if (align_show and self.playback_show.session and self.sync_playback_enabled()
                 and self.ctx.app_settings.get('slideshow_sync_navigation')
-                and not self._audio_only_playback
+                and not audio_only
                 and self.ctx.app_settings.get('page_turn_mode') == 'com' and self.project.notes_list):
             try:
                 self.playback_show.goto_page(self.project.notes_list[0]['page'])
@@ -803,6 +899,7 @@ class PPTReviewer(QWidget, Ui_mainwindow):
         if not ready:
             self.playing_script_preview.set_position()
             self.playing_script_preview.set_content('', empty_text='播放时显示当前讲稿')
+            self.playback_state_changed.emit()
             return
         index = min(max(self.project.current_index, 0), len(self.project.notes_list) - 1)
         page = self.project.notes_list[index]['page']
@@ -823,12 +920,13 @@ class PPTReviewer(QWidget, Ui_mainwindow):
             playing=self._playing_sequence and self.is_play_notes,
             countdown=self._playing_sequence and not self.is_play_notes,
         )
+        self.playback_state_changed.emit()
 
     def _refresh_play_button(self):
         active = self._playing_sequence or self.playback_show.preparing
         action = '停止' if active else '播放'
         self.playButton.setAccessibleName(action)
-        self.playButton.setToolTip(action)
+        self.playButton.setToolTip('正在准备 PPT 放映，点击可取消' if self.playback_show.preparing else action)
         self.playButton.setIcon((icons.SystemIcon.STOP if active else icons.SystemIcon.PLAY).icon(Theme.DARK))
         self.playButton.setEnabled(active or (self.project.audio_loaded and not self.is_busy()))
         navigation_enabled = self.project.audio_loaded and not self.is_busy()
@@ -869,6 +967,201 @@ class PPTReviewer(QWidget, Ui_mainwindow):
     def _refresh_overview_position(self, *_):
         position = self.player.position() if self.is_play_notes else 0
         self.playbackOverview.set_position(self.project.current_index, position)
+        ratio = 0.0
+        if self._playing_sequence and self.is_play_notes:
+            duration = self.player.duration()
+            if duration <= 0 and 0 <= self.project.current_index < len(self.project.notes_duration_list):
+                duration = round(self.project.notes_duration_list[self.project.current_index] * 1000)
+            if duration > 0:
+                ratio = max(0.0, min(1.0, position / float(duration)))
+        self.playback_progress_changed.emit(ratio)
+
+    def can_enter_compact_mode(self) -> bool:
+        """已导入讲稿即可使用悬浮控制条（未生成配音时以提词模式运行）。"""
+        return bool(self.project.notes_list)
+
+    def has_active_slideshow(self) -> bool:
+        """当前是否处于关联 PPT 放映会话中（含由软件启动的放映或外部放映跟随）。"""
+        if self.playback_show.preparing or self._external_show_active:
+            return True
+        if self.playback_show.session and self.playback_show.session.presentation.is_active():
+            return True
+        return bool(getattr(self.ctx.slideshow_watcher, '_had_show', False) is True)
+
+    def set_compact_mode_active(self, active: bool):
+        active = bool(active)
+        if active == self._compact_mode_active:
+            return
+        self._compact_mode_active = active
+        if not active and not bool(self.ctx.app_settings.get('compact_mode_auto_enter')):
+            self._followed_empty_page = None
+        self.refresh_slideshow_watch()
+        if (active and self._needs_compact_watch()
+                and not self.playback_show.session and not self._external_show_active
+                and getattr(self.ctx.slideshow_watcher, '_had_show', False) is True):
+            self.on_slideshow_began()
+
+    def compact_state(self) -> CompactPlaybackState:
+        """构建悬浮控制条所需的只读状态快照（兼容配音播放与纯讲稿提词两种场景）。"""
+        active = self._playing_sequence or self.playback_show.preparing
+        busy = self.is_busy()
+        has_script = bool(self.project.notes_list)
+        audio_ready = bool(self.project.audio_loaded and has_script)
+        can_play = active or (audio_ready and not busy)
+        countdown_remaining = (
+            self.countdown.remaining
+            if self._playing_sequence and not self.is_play_notes
+            else None
+        )
+        countdown_total = int(self.currentSpinBox.value()) if countdown_remaining is not None else 0
+        if not has_script:
+            return CompactPlaybackState(
+                ready=False,
+                audio_ready=False,
+                has_notes=bool(self.project.notes),
+                busy=busy,
+                preparing=self.playback_show.preparing,
+                playing=active,
+                countdown_remaining=countdown_remaining,
+                countdown_total=countdown_total,
+                can_play=can_play,
+                empty_text='请先导入 PPT 或讲稿',
+            )
+        notes = self.project.notes_list
+        limit = (
+            min(len(notes), len(self.project.media_list))
+            if (audio_ready and self.project.media_list)
+            else len(notes)
+        )
+        page_entries = []
+        seen_pages = set()
+        for idx in range(limit):
+            item_page = notes[idx]['page']
+            if item_page in seen_pages:
+                continue
+            seen_pages.add(item_page)
+            spoken = str(self.project.audio_edits.get(idx, {}).get('spoken_text', notes[idx]['text']) or '')
+            snippet = ' '.join(spoken.split())
+            page_entries.append((item_page, snippet[:40]))
+        playable_pages = [entry[0] for entry in page_entries]
+        segment_counts = {}
+        for note in notes:
+            segment_counts[note['page']] = segment_counts.get(note['page'], 0) + 1
+        max_page_segments = max(segment_counts.values(), default=1)
+        following_show = bool(
+            self._external_show_active
+            or (self.playback_show.session and self.playback_show.session.presentation.is_active())
+        )
+        nav_enabled = not busy and limit > 0
+
+        page_count = max(self.project.notes, default=1)
+        if self._followed_empty_page is not None:
+            page = int(self._followed_empty_page)
+            page_count = max(page_count, page)
+            page_segment = page_segment_count = 0
+            script_text, following_texts = '', ()
+            empty_text = f'第 {page} 页无讲稿'
+        else:
+            index = min(max(self.project.current_index, 0), len(notes) - 1)
+            page = notes[index]['page']
+            start, end = index, index + 1
+            while start > 0 and notes[start - 1]['page'] == page:
+                start -= 1
+            while end < len(notes) and notes[end]['page'] == page:
+                end += 1
+            texts = tuple(
+                self.project.audio_edits.get(i, {}).get('spoken_text', notes[i]['text'])
+                for i in range(start, end)
+            )
+            offset = index - start
+            page_segment, page_segment_count = offset + 1, end - start
+            script_text, following_texts = texts[offset], texts[offset + 1:]
+            empty_text = '本段无讲稿'
+        return CompactPlaybackState(
+            ready=True,
+            audio_ready=audio_ready,
+            has_notes=True,
+            following_show=following_show,
+            busy=busy,
+            preparing=self.playback_show.preparing,
+            playing=active,
+            countdown_remaining=countdown_remaining,
+            countdown_total=countdown_total,
+            page=page,
+            page_count=page_count,
+            page_segment=page_segment,
+            page_segment_count=page_segment_count,
+            max_page_segments=max_page_segments,
+            can_play=can_play,
+            can_prev=nav_enabled and any(p < page for p in playable_pages),
+            can_next=nav_enabled and any(p > page for p in playable_pages),
+            can_replay=audio_ready and nav_enabled,
+            script_text=script_text,
+            following_texts=following_texts,
+            page_entries=tuple(page_entries),
+            empty_text=empty_text,
+        )
+
+    def active_slideshow_hwnd(self) -> int:
+        """返回当前正在放映的 PPT 窗口句柄，无放映时返回 0。"""
+        session = self.playback_show.session
+        if session is not None and session.presentation.is_active():
+            hwnd = session.presentation.slideshow_window_hwnd()
+            if hwnd:
+                return hwnd
+        return slideshow.active_slideshow_hwnd(self.slideshow_source())
+
+    def jump_to_page(self, page: int):
+        """跳转到指定页第一段，兼容已配音与仅导入讲稿的提词浏览。"""
+        target_page = int(page)
+        if self.project.audio_loaded:
+            had_empty = self._followed_empty_page is not None
+            self._followed_empty_page = None
+            self._jump_to_position('page', target_page)
+            if had_empty:
+                self._refresh_playing_script()
+            return
+        if self.is_busy() or not self.project.notes_list:
+            return
+        index = self.get_index_from_page(target_page)
+        if index < 0:
+            self.create_warning_info_bar('此页没有讲稿', f'当前讲稿不包含第 {target_page} 页')
+            return
+        self._followed_empty_page = None
+        if index != self.project.current_index:
+            self.project.current_index = index
+        self.set_current_label_text()
+
+    def step_page(self, direction: int):
+        """按页切换至上一页或下一页首段，兼容已配音、纯提词与无讲稿过渡页。"""
+        if self.is_busy() or not self.project.notes_list:
+            return
+        step = -1 if int(direction) < 0 else 1
+        if self._followed_empty_page is not None:
+            current_page = self._followed_empty_page
+            pages = sorted({item['page'] for item in self.project.notes_list})
+            candidates = [p for p in pages if p < current_page] if step < 0 else [p for p in pages if p > current_page]
+            if candidates:
+                self.jump_to_page(candidates[-1] if step < 0 else candidates[0])
+            return
+        if self.project.audio_loaded:
+            self._change_page(step)
+            return
+        previous, following = self._neighbor_pages()
+        target = previous if step < 0 else following
+        if target is not None:
+            self.jump_to_page(target)
+
+    def restart_page(self):
+        """从当前页第一段重新开始播放。"""
+        if (self.is_busy() or not self.project.audio_loaded
+                or not self.project.notes_list or not self.project.media_list):
+            return
+        index = min(max(self.project.current_index, 0), len(self.project.notes_list) - 1)
+        first_index = self.get_index_from_page(self.project.notes_list[index]['page'])
+        if not 0 <= first_index < len(self.project.media_list):
+            return
+        self._seek_segment(first_index - self.project.current_index)
 
     def _sync_navigation_history(self):
         if self._navigation_notes is not self.project.notes_list or not self.project.audio_loaded:
@@ -937,6 +1230,8 @@ class PPTReviewer(QWidget, Ui_mainwindow):
         """定位到目标讲稿，保留当前播放状态；播放中跳转不重放倒计时。"""
         if self.is_busy() or not self.project.audio_loaded or not self.project.notes_list:
             return
+        had_empty = self._followed_empty_page is not None
+        self._followed_empty_page = None
         index = self.get_index_from_page(value) if kind == 'page' else value - 1
         if index < 0 and kind == 'page':
             self.create_warning_info_bar('此页没有讲稿', f'当前讲稿不包含第 {value} 页')
@@ -946,13 +1241,15 @@ class PPTReviewer(QWidget, Ui_mainwindow):
         if index == self.project.current_index:
             if restart_current and self._playing_sequence:
                 self._seek_segment(0, remember_position=False)
+            elif had_empty:
+                self._refresh_playing_script()
             return
         if self._playing_sequence:
             self._seek_segment(index - self.project.current_index, remember_position=remember_position)
         else:
             if remember_position:
                 self._remember_navigation(index)
-            self.stop_audio()
+            self.stop_audio(preserve_audio_only=True)
             self.project.current_index = index
             self.set_current_label_text()
 
@@ -985,6 +1282,24 @@ class PPTReviewer(QWidget, Ui_mainwindow):
         self.project.current_index = next_index
         self.play_audio()
 
+    def _current_show_normalized_pos(self) -> tuple[int, int | None] | None:
+        if not self.playback_show.session:
+            return None
+        try:
+            presentation = self.playback_show.session.presentation
+            view = presentation.window.View
+            page = int(view.Slide.SlideIndex)
+            raw_click = self.playback_show._click_index(view)
+            if raw_click is None:
+                return page, None
+            if presentation.provider == 'WPS 演示' and self.playback_show.click_base is not None:
+                if raw_click < 0:
+                    return page, raw_click
+                return page, max(0, raw_click - self.playback_show.click_base)
+            return page, raw_click
+        except Exception:
+            return None
+
     def send_page_down(self, next_index=None):
         """发送翻页键。
 
@@ -1000,10 +1315,19 @@ class PPTReviewer(QWidget, Ui_mainwindow):
             if self.playback_show.session:
                 try:
                     self._advancing_show = True
+                    self._pre_auto_animation_page = None
                     index = self.project.current_index if next_index is None else next_index
-                    self.playback_show.advance_to(self.project.notes_list[index]['page'])
+                    target_page = int(self.project.notes_list[index]['page'])
+                    before_pos = self._current_show_normalized_pos()
+                    self.playback_show.advance_to(target_page)
+                    if before_pos is not None and before_pos[0] == target_page and before_pos[1] is not None:
+                        expected_click = max(0, before_pos[1]) + 1
+                        self._pending_self_click = (target_page, expected_click, time.monotonic() + 0.5)
+                    else:
+                        self._pending_self_click = None
                     return True
                 except Exception as exc:
+                    self._pending_self_click = None
                     if (not self.ctx.app_settings.get('slideshow_stop_on_exit')
                             and not self.playback_show.session.presentation.is_active()):
                         self.on_slideshow_ended()
@@ -1057,6 +1381,9 @@ class PPTReviewer(QWidget, Ui_mainwindow):
 
     def toggle_play(self):
         """在播放与停止之间切换。"""
+        if (self._playing_sequence and not self.playback_show.preparing
+                and time.monotonic() < self._launch_click_guard_until):
+            return
         if (self._playing_sequence or self.playback_show.preparing
                 or self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState):
             self.stop_audio()
@@ -1070,7 +1397,8 @@ class PPTReviewer(QWidget, Ui_mainwindow):
         index = min(max(self.project.current_index + offset, 0), len(self.project.media_list) - 1)
         if remember_position:
             self._remember_navigation(index)
-        self.stop_audio()
+        self._followed_empty_page = None
+        self.stop_audio(preserve_audio_only=True)
         self.is_play_notes = True
         self.project.current_index = index
         self.set_current_label_text()
@@ -1178,6 +1506,7 @@ class PPTReviewer(QWidget, Ui_mainwindow):
         self.presentation_monitor.comments_enabled = self.project.script_comments_enabled
         self.stop_audio()
         self.release_playback_show()
+        self._followed_empty_page = None
         self.player.setSource(QUrl())
         self.generation.apply_script_only()
         self.getFileButton.setEnabled(True)
@@ -1577,9 +1906,11 @@ class PPTReviewer(QWidget, Ui_mainwindow):
         """停止播放并清空当前配音，讲稿和关联信息由工程对象保留。"""
         self.stop_audio()
         self.release_playback_show()
+        self._followed_empty_page = None
         self.player.setSource(QUrl())
         self.project.clear_audio()
         self.check_import()
+        self.refresh_slideshow_watch()
         self.audio_changed.emit()
 
     def reading_notes(self):
@@ -1768,6 +2099,7 @@ class PPTReviewer(QWidget, Ui_mainwindow):
         """从当前索引开始新的倒计时或正文播放流程。"""
         if self.is_busy() or not self.project.audio_loaded or not self.project.notes_list or not self.project.media_list:
             return
+        self._followed_empty_page = None
         self.refresh_presentation_state()
         self._page_turn_notified = False
         self._audio_only_playback = False
@@ -1784,6 +2116,9 @@ class PPTReviewer(QWidget, Ui_mainwindow):
 
     def _prepare_playback_show(self, *, countdown=True):
         self._playback_countdown = countdown
+        self._pending_self_click = None
+        self._pre_auto_animation_page = None
+        self._launch_click_guard_until = 0.0
         self.ctx.slideshow_watcher.stop()
         self.getFileButton.setEnabled(False)
         self.playback_show.prepare(self.project.presentation_path,
@@ -1794,16 +2129,31 @@ class PPTReviewer(QWidget, Ui_mainwindow):
                                    preference=self.ctx.app_settings.get('presentation_preference'))
         self._refresh_play_button()
         self.refresh_presentation_state()
+        self.playback_state_changed.emit()
+        if self.isVisible():
+            self.playback_header_widget.layout().activate()
+            self.playback_status_widget.layout().activate()
+            if self.playback_header_widget.isVisible():
+                self.playback_header_widget.repaint()
+            if self.playButton.isVisible():
+                self.playButton.repaint()
 
     def _finish_playback_preparation(self):
         self.getFileButton.setEnabled(True)
         self._refresh_play_button()
         self.refresh_presentation_state()
         self.presentation_monitor.poll()
+        self.playback_state_changed.emit()
 
     def _playback_show_ready(self):
+        self._external_show_active = False
+        self._followed_empty_page = None
+        if self.playback_show.last_launch_elapsed >= 0.25:
+            # 演示软件冷启动同步耗时较长时，忽略期间积压在事件队列中的重复点击，防止刚启动即误停止。
+            self._launch_click_guard_until = self.playback_show.last_launch_finished_at + 0.35
         self._finish_playback_preparation()
         self.refresh_slideshow_watch()
+        self.slideshow_playback_started.emit()
         if self._playback_countdown:
             self._continue_audio_playback()
         else:
@@ -1811,6 +2161,8 @@ class PPTReviewer(QWidget, Ui_mainwindow):
 
     def _bring_playback_dialog_forward(self):
         window = self.window()
+        if hasattr(window, 'exit_compact_mode'):
+            window.exit_compact_mode(activate=True)
         if hasattr(window, 'switchTo'):
             window.switchTo(self)
         window.raise_()
@@ -1831,6 +2183,7 @@ class PPTReviewer(QWidget, Ui_mainwindow):
 
     def _playback_prepare_failed(self, message):
         self._finish_playback_preparation()
+        self.refresh_slideshow_watch()
         self.create_warning_info_bar('无法准备播放', message)
 
     def _continue_audio_playback(self):
@@ -1854,6 +2207,7 @@ class PPTReviewer(QWidget, Ui_mainwindow):
         return slideshow.describe(self.project.presentation_path)
 
     def release_playback_show(self):
+        self._pre_auto_animation_page = None
         self.ctx.slideshow_watcher.stop()
         self.playback_show.release()
 
@@ -1864,7 +2218,7 @@ class PPTReviewer(QWidget, Ui_mainwindow):
                 or self.ctx.app_settings.get('page_turn_mode') != 'com'):
             return
         try:
-            self.playback_show.ensure_running()
+            self.playback_show.ensure_running(resume=True)
         except RuntimeError as exc:
             self.stop_audio()
             self.create_warning_info_bar('同步播放已停止', str(exc))
@@ -1874,24 +2228,39 @@ class PPTReviewer(QWidget, Ui_mainwindow):
             return
         if self.playback_show.session and self.playback_show.session.presentation.is_active():
             return
+        self._pending_self_click = None
+        self._pre_auto_animation_page = None
+        was_external = self._external_show_active
+        had_session = self.playback_show.session is not None
+        self._external_show_active = False
+        self._followed_empty_page = None
         if (self.sync_playback_enabled() and not self._audio_only_playback
                 and self.ctx.app_settings.get('page_turn_mode') == 'com'):
             was_playing = self._playing_sequence
             stop = bool(self.ctx.app_settings.get('slideshow_stop_on_exit'))
             if stop:
                 self.stop_audio()
-            else:
+            elif was_playing:
                 self._audio_only_playback = True
             self.release_playback_show()
             self.refresh_slideshow_watch()
+            self.slideshow_playback_ended.emit()
             if was_playing:
                 if stop:
                     self.create_warning_info_bar('放映已结束', '配音已停止，可点击播放重新连接放映。')
                 else:
                     self.create_success_info_bar('放映已结束', '继续播放配音。')
+        elif had_session:
+            self.release_playback_show()
+            self.refresh_slideshow_watch()
+            self.slideshow_playback_ended.emit()
+        if was_external:
+            self._refresh_playing_script()
+            self.external_slideshow_ended.emit()
 
     def play_wait(self):
         """显示数字倒计时，结束后开始正文。"""
+        self._followed_empty_page = None
         self.is_play_notes = False
         self._playing_sequence = True
         self.countdown.start(self.currentSpinBox.value())
@@ -1918,53 +2287,207 @@ class PPTReviewer(QWidget, Ui_mainwindow):
 
     # 放映进度跟随
 
+    def _needs_sync_watch(self) -> bool:
+        return bool(
+            self.ctx.app_settings.get('scroll_enabled')
+            and self.ctx.app_settings.get('page_turn_mode') == 'com'
+            and self.project.notes_list
+            and self.can_sync_playback()
+            and not self._audio_only_playback
+        )
+
+    def _needs_compact_watch(self) -> bool:
+        return bool(
+            self.project.notes_list
+            and self.project.presentation_path
+            and (
+                bool(self.ctx.app_settings.get('compact_mode_auto_enter'))
+                or self._compact_mode_active
+            )
+        )
+
     def refresh_slideshow_watch(self):
-        """按翻页方式与讲稿状态决定是否订阅放映事件。
+        """按同步翻页或悬浮提词需求决定是否订阅放映事件。
 
         没有讲稿时无从跟随，此时不订阅，启动阶段也就不必加载 COM 依赖。
         """
         self._refresh_sync_switch()
         watcher = self.ctx.slideshow_watcher
-        if (self.ctx.app_settings.get('scroll_enabled')
-                and self.ctx.app_settings.get('page_turn_mode') == 'com'
-                and self.project.notes_list and self.can_sync_playback() and not self._audio_only_playback):
+        if (self.playback_show.preparing
+                or any(worker.isRunning() for worker in self.playback_show._workers)
+                or getattr(self.window(), '_waiting_to_close', False)):
+            watcher.stop()
+            return
+        if self._needs_sync_watch() or self._needs_compact_watch():
             if self.playback_show.session:
-                watcher.start(self.slideshow_source(), application=self.playback_show.application)
+                watcher.start(
+                    self.slideshow_source(),
+                    application=self.playback_show.application,
+                    provider=self.playback_show.provider,
+                )
             else:
                 watcher.start(self.project.presentation_path)
         else:
+            self._external_show_active = False
+            self._followed_empty_page = None
             watcher.stop()
 
-    def on_slideshow_slide_changed(self, page: int):
-        """放映页码变化时对齐播放索引。
+    def _read_watcher_int(self, method_name: str) -> int | None:
+        reader = getattr(self.ctx.slideshow_watcher, method_name, None)
+        if callable(reader):
+            candidate = reader()
+            if isinstance(candidate, int) and not isinstance(candidate, bool):
+                return candidate
+        return None
 
-        用户在演示软件里手动翻页后，软件不再按自己的计数继续，避免两边错位。
-        正在播放正文时从新页重新开始，否则当前音频放完会在新索引上再前进一段。
-        """
-        if (not self.sync_playback_enabled() or not self.can_sync_playback()
-                or not self.ctx.app_settings.get('slideshow_follow_page')
-                or self.ctx.app_settings.get('page_turn_mode') != 'com'
-                or self._audio_only_playback or self._advancing_show
-                or not self.project.notes_list):
-            return
-        index = self.get_index_from_page(int(page))
-        if index < 0 or index == self.project.current_index:
-            return
+    def _read_watcher_last_click(self, page: int) -> int | None:
+        reader = getattr(self.ctx.slideshow_watcher, 'last_click_for', None)
+        if callable(reader):
+            candidate = reader(int(page))
+            if isinstance(candidate, int) and not isinstance(candidate, bool):
+                return candidate
+        return None
 
+    def _index_for_slide_click(self, page: int, click: int | None = None) -> int:
+        """按页码与页内点击序号定位讲稿索引；无该页讲稿时返回 -1。"""
+        target_page = int(page)
+        start = self.get_index_from_page(target_page)
+        if start < 0:
+            return -1
+        if click is None or int(click) <= 0:
+            return start
+        notes = self.project.notes_list
+        end = start + 1
+        while end < len(notes) and notes[end]['page'] == target_page:
+            end += 1
+        offset = min(max(0, int(click)), (end - start) - 1)
+        return start + offset
+
+    def _sync_to_external_slide(self, page: int, click: int | None = None):
+        """独立放映换页或推进点击动画时同步位置；遇到无讲稿页时保留当前索引并展示空页提示。"""
+        page = int(page)
+        index = self._index_for_slide_click(page, click)
+        if index >= 0:
+            self._followed_empty_page = None
+            changed = index != self.project.current_index
+            if changed:
+                self.project.current_index = index
+            if self.playback_show.session:
+                self.playback_show.sync_external_position(page, self._segment_offset())
+            if changed:
+                self.set_current_label_text()
+            else:
+                self.playback_state_changed.emit()
+        else:
+            self._followed_empty_page = page
+            self.playback_state_changed.emit()
+
+    def on_slideshow_began(self):
+        """检测到外部 PowerPoint / WPS 启动了关联文稿的放映时进入跟随状态。"""
+        if self.playback_show.preparing or self.playback_show.session or not self.project.notes_list:
+            return
+        if not self._needs_compact_watch():
+            return
+        self._external_show_active = True
+        page = self._read_watcher_int('current_slide')
+        click = self._read_watcher_int('current_click')
+        if page is not None:
+            self._sync_to_external_slide(page, click=click)
+        else:
+            self._refresh_playing_script()
+        self.external_slideshow_started.emit()
+
+    def _handle_compact_external_position(self, page: int, click: int | None) -> bool:
+        """未在顺序朗读时，按悬浮提词跟随逻辑对齐外部放映位置。"""
+        if not (not self._playing_sequence and self._needs_compact_watch()
+                and (self._external_show_active or self._compact_mode_active)):
+            return False
+        if not self._external_show_active and not self.playback_show.session:
+            self._external_show_active = True
+            self._sync_to_external_slide(page, click=click)
+            self.external_slideshow_started.emit()
+            return True
+        self._sync_to_external_slide(page, click=click)
+        return True
+
+    def _apply_external_playback_sync(self, page: int, index: int):
+        """同步播放中收到外部翻页或点击推进时，对齐讲稿位置并衔接朗读。"""
         playing = (self.is_play_notes
-                   and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState)
+                   and (self._playing_sequence
+                        or self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState))
         self.project.current_index = index
         if self.playback_show.session:
-            self.playback_show.click_base = self.playback_show._click_index(
-                self.playback_show.session.presentation.window.View)
+            self.playback_show.sync_external_position(int(page), self._segment_offset())
         self.set_current_label_text()
         if playing:
             self.next_timer.stop()
             self.player.stop()
             self.play_audio()
 
+    def on_slideshow_slide_changed(self, page: int):
+        """放映页码变化时对齐播放索引或当前讲稿位置。
+
+        用户在演示软件里手动翻页后，软件不再按自己的计数继续，避免两边错位。
+        独立放映跟随时兼容无讲稿过渡页；正在播放正文时从新页重新开始。
+        """
+        if self.playback_show.preparing or self._advancing_show:
+            return
+        self._pending_self_click = None
+        click = self._read_watcher_last_click(page)
+        self._pre_auto_animation_page = int(page) if click is not None and click < 0 else None
+        if self._handle_compact_external_position(page, click):
+            return
+        if (not self.sync_playback_enabled() or not self.can_sync_playback()
+                or not self.ctx.app_settings.get('slideshow_follow_page')
+                or self.ctx.app_settings.get('page_turn_mode') != 'com'
+                or self._audio_only_playback
+                or not self.project.notes_list):
+            return
+        self._followed_empty_page = None
+        index = (self._index_for_slide_click(page, click)
+                 if click is not None else self.get_index_from_page(int(page)))
+        if index < 0 or index == self.project.current_index:
+            return
+        self._apply_external_playback_sync(page, index)
+
+    def on_slideshow_click_changed(self, page: int, click: int):
+        """放映页内点击动画推进或回退时同步当前段落。
+
+        同步播放中若用户在放映窗口里提前触发或回滚动画，也实时对齐当前段并切换朗读；
+        若页首自动动画被向上翻撤回至 -1，待用户手动再次推进回 0 时同步重播首段，避免错位；
+        软件自身推进触发的异步回调由 _advancing_show 与 _pending_self_click 过滤，不打断朗读。
+        """
+        if self.playback_show.preparing or self._advancing_show:
+            return
+        page, click = int(page), int(click)
+        if self._pending_self_click is not None:
+            expected_page, expected_click, deadline = self._pending_self_click
+            self._pending_self_click = None
+            if time.monotonic() <= deadline and (page, click) == (expected_page, expected_click):
+                return
+        replayed_opening_auto = (click == 0 and self._pre_auto_animation_page == page)
+        self._pre_auto_animation_page = page if click < 0 else None
+        if not self.project.notes_list:
+            return
+        if self._handle_compact_external_position(page, click):
+            return
+        if (not self.sync_playback_enabled() or not self.can_sync_playback()
+                or not self.ctx.app_settings.get('slideshow_follow_page')
+                or self.ctx.app_settings.get('page_turn_mode') != 'com'
+                or self._audio_only_playback):
+            return
+        self._followed_empty_page = None
+        index = self._index_for_slide_click(page, click)
+        if index < 0:
+            return
+        if index == self.project.current_index and not replayed_opening_auto:
+            return
+        self._apply_external_playback_sync(page, index)
+
     def create_success_info_bar(self, title, text):
         """在主页顶部显示短暂的成功提示。"""
+        if self._compact_notifier is not None and self._compact_notifier('success', title, text):
+            return
         InfoBar.success(
             title=title,
             content=text,
@@ -1977,6 +2500,8 @@ class PPTReviewer(QWidget, Ui_mainwindow):
 
     def create_warning_info_bar(self, title, text):
         """在主页顶部显示短暂的警告提示。"""
+        if self._compact_notifier is not None and self._compact_notifier('warning', title, text):
+            return
         InfoBar.warning(
             title=title,
             content=text,
@@ -1990,6 +2515,8 @@ class PPTReviewer(QWidget, Ui_mainwindow):
     def create_error_info_bar(self, title, text):
         """在主页顶部显示需要手动关闭的错误提示。"""
         log_error(title, text)
+        if self._compact_notifier is not None and self._compact_notifier('error', title, text):
+            return
         InfoBar.error(
             title=title,
             content=text,

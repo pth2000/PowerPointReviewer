@@ -10,6 +10,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -30,6 +31,36 @@ from app.video.obs_client import ObsClient, ObsRequestError
 logger = logging.getLogger(__name__)
 RUNTIME_DIR = DATA_DIR / 'cache/obs-studio'
 _IGNORED = ('*.pdb', 'obs-browser*', 'obs-vst*')
+_DLL_DIRECTORY_LOCK = threading.Lock()
+_RETAINED_LOCKS_LOCK = threading.Lock()
+_RETAINED_LOCKS: list[tuple[object, QLockFile]] = []
+
+
+def _retain_lock(process, lock):
+    """滞留 OBS 进程未退出时保留锁对象引用，避免对象回收提前解锁。"""
+    with _RETAINED_LOCKS_LOCK:
+        if any(existing_lock is lock for _, existing_lock in _RETAINED_LOCKS):
+            return
+        _RETAINED_LOCKS.append((process, lock))
+
+
+def _prune_retained_locks():
+    """回收已退出 OBS 进程持有的滞留文件锁。"""
+    with _RETAINED_LOCKS_LOCK:
+        remaining = []
+        for process, lock in _RETAINED_LOCKS:
+            try:
+                exited = process is None or process.poll() is not None
+            except Exception:
+                exited = True
+            if exited:
+                try:
+                    lock.unlock()
+                except Exception:
+                    pass
+            else:
+                remaining.append((process, lock))
+        _RETAINED_LOCKS[:] = remaining
 
 
 def _installation_files(source):
@@ -52,12 +83,13 @@ def _external_libraries():
     if not getattr(sys, 'frozen', False):
         yield
         return
-    original = win32api.GetDllDirectory()
-    try:
-        win32api.SetDllDirectory(None)
-        yield
-    finally:
-        win32api.SetDllDirectory(original)
+    with _DLL_DIRECTORY_LOCK:
+        original = win32api.GetDllDirectory()
+        try:
+            win32api.SetDllDirectory(None)
+            yield
+        finally:
+            win32api.SetDllDirectory(original)
 
 
 def wait_saved(path, cancelled, timeout=30):
@@ -111,12 +143,22 @@ def _encoder(executable, options):
     probe = executable.parent / 'obs-nvenc-test.exe'
     if probe.is_file():
         try:
+            # 仅在创建子进程瞬间清空 DLL 目录，避免等待探测期间影响主进程 DLL 加载。
             with _external_libraries():
-                result = subprocess.run([str(probe)], cwd=str(executable.parent), capture_output=True,
-                                        timeout=8, creationflags=subprocess.CREATE_NO_WINDOW)
+                process = subprocess.Popen(
+                    [str(probe)], cwd=str(executable.parent),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            try:
+                stdout, _ = process.communicate(timeout=8)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
             data = configparser.ConfigParser()
-            data.read_string(result.stdout.decode('utf-8', errors='replace'))
-            if (result.returncode == 0 and data.getboolean('general', 'nvenc_supported', fallback=False)
+            data.read_string((stdout or b'').decode('utf-8', errors='replace'))
+            if (process.returncode == 0 and data.getboolean('general', 'nvenc_supported', fallback=False)
                     and data.getint('h264', 'codec_supported', fallback=0)
                     and options.width <= data.getint('h264', 'max_width', fallback=0)
                     and options.height <= data.getint('h264', 'max_height', fallback=0)):
@@ -156,6 +198,7 @@ class ObsRuntime:
     def _prepare_runtime(self):
         if self.cancelled():
             raise MuxCancelled()
+        _prune_retained_locks()
         self.runtime.parent.mkdir(parents=True, exist_ok=True)
         lock = QLockFile(str(self.runtime.with_suffix('.lock')))
         lock.setStaleLockTime(0)
@@ -337,13 +380,24 @@ class ObsRuntime:
                     win32gui.PostMessage(windows[0], 0x0010, 0, 0)
                 except (OSError, pywintypes.error):
                     pass
-            try:
-                self.process.wait(timeout=15)
-            except subprocess.TimeoutExpired:
+                try:
+                    self.process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    self.forced_shutdown = True
+                    logger.warning('OBS 主窗口退出超时，结束本次录制进程：PID=%s', self.process.pid)
+                    self.process.terminate()
+                    try:
+                        self.process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        logger.warning('终止 OBS 进程后仍未退出：PID=%s', self.process.pid)
+            elif self.process.poll() is None:
                 self.forced_shutdown = True
-                logger.warning('OBS 主窗口退出超时，结束本次录制进程：PID=%s', self.process.pid)
+                logger.warning('未找到 OBS 主窗口，直接结束本次录制进程：PID=%s', self.process.pid)
                 self.process.terminate()
-                self.process.wait(timeout=5)
+                try:
+                    self.process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    logger.warning('终止 OBS 进程后仍未退出：PID=%s', self.process.pid)
 
     def _save_diagnostics(self):
         if self._diagnostics_saved or self.process is None:
@@ -382,18 +436,42 @@ class ObsRuntime:
                 self.job.Close()
                 self.job = None
                 if self.process and self.process.poll() is None:
-                    self.process.wait(timeout=5)
-            if self.lock and (self.process is None or self.process.poll() is not None):
-                try:
-                    self.exit_code = self.process.poll() if self.process else None
                     try:
-                        self._save_diagnostics()
+                        self.process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        logger.warning('关闭 Job 后 OBS 仍未退出：PID=%s', self.process.pid)
+            if self.process and self.process.poll() is None:
+                self.forced_shutdown = True
+                logger.warning('OBS 未正常退出，尝试强制终止：PID=%s', self.process.pid)
+                try:
+                    self.process.kill()
+                    self.process.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    logger.warning('无法强制终止 OBS 进程：PID=%s', self.process.pid, exc_info=True)
+            if self.lock:
+                if self.process is None or self.process.poll() is not None:
+                    try:
+                        self.exit_code = self.process.poll() if self.process else None
+                        try:
+                            self._save_diagnostics()
+                        except OSError:
+                            logger.warning('无法保存 OBS 退出诊断', exc_info=True)
+                        try:
+                            self._remove_directory('config')
+                        except OSError:
+                            logger.warning('无法清理 OBS 临时配置目录', exc_info=True)
+                    finally:
+                        self.lock.unlock()
+                        self.lock = None
+                else:
+                    # 进程仍滞留时尽量移除含随机密码的 WebSocket 配置，避免凭据长期落盘。
+                    ws_config = self.runtime / 'config/obs-studio/plugin_config/obs-websocket/config.json'
+                    try:
+                        if ws_config.is_file() and not ws_config.is_symlink():
+                            ws_config.unlink(missing_ok=True)
                     except OSError:
-                        logger.warning('无法保存 OBS 退出诊断', exc_info=True)
-                    self._remove_directory('config')
-                finally:
-                    self.lock.unlock()
-                    self.lock = None
+                        logger.warning('无法移除滞留 OBS 的 WebSocket 凭据文件', exc_info=True)
+                    _retain_lock(self.process, self.lock)
         if self.process:
             self.exit_code = self.process.poll()
             if self.exit_code not in (None, 0) or self.forced_shutdown:

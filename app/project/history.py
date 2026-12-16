@@ -81,7 +81,7 @@ def save_session(project, root, engine, *, baseline=None):
         'mark': project.mark,
         'script_comments_enabled': project.script_comments_enabled,
         'speaker': speaker_name,
-        'generation_profile': generation_profile,
+        'generation_profile': segment_audio.public_profile(generation_profile),
         'notes': project.notes,
         'items': items,
     }
@@ -111,6 +111,8 @@ def load_session(record_path, cache_dir, build_cache_key, *, fallback_mark="●"
     items = record.get('items', [])
     if not items:
         raise RuntimeError('历史记录为空，无法加载')
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        raise RuntimeError('历史记录格式不正确，请选择有效的记录文件。')
 
     missing_list = []
     media_list = []
@@ -135,7 +137,7 @@ def load_session(record_path, cache_dir, build_cache_key, *, fallback_mark="●"
 
         cache_path = None
         for ext in ext_candidates:
-            candidate = cache_dir / f'{cache_key}.{ext}'
+            candidate = segment_audio.cache_path(cache_dir, {'key': cache_key, 'ext': ext})
             if candidate.exists() and candidate.stat().st_size > 0:
                 cache_path = candidate
                 cache_ext = ext
@@ -181,7 +183,7 @@ def load_session(record_path, cache_dir, build_cache_key, *, fallback_mark="●"
     project.notes = restored
     project.script_comments_enabled = bool(record.get('script_comments_enabled', False))
     profile = record.get('generation_profile')
-    project.generation_profile = profile if isinstance(profile, dict) else {}
+    project.generation_profile = segment_audio.public_profile(profile) if isinstance(profile, dict) else {}
     project.generation_speaker = str(record.get('speaker') or '')
 
     project.notes_list = notes_list

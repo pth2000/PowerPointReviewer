@@ -5,6 +5,7 @@
 
 import re
 import shutil
+import tempfile
 import wave
 from datetime import datetime
 from pathlib import Path
@@ -156,11 +157,15 @@ def build_srt(notes_list, durations, media_paths=None):
         for begin, end, caption in spans:
             if end <= begin:
                 continue
+            lines = [line.strip() for line in str(caption).replace('\r\n', '\n').replace('\r', '\n').split('\n')
+                     if line.strip()]
+            if not lines:
+                continue
             index += 1
             blocks.append(
                 f'{index}\n'
                 f'{format_srt_timestamp(begin)} --> {format_srt_timestamp(end)}\n'
-                f'{caption}\n'
+                f'{"\n".join(lines)}\n'
             )
 
     return '\n'.join(blocks)
@@ -254,31 +259,48 @@ def merge_audio(media_paths, target_path: Path) -> None:
     suffix = suffixes.pop()
     target_path.parent.mkdir(parents=True, exist_ok=True)
 
-    if suffix == '.wav':
-        params = None
-        with wave.open(str(target_path), 'wb') as writer:
-            for path in sources:
-                try:
-                    reader = wave.open(str(path), 'rb')
-                except wave.Error as e:
-                    raise RuntimeError(
-                        f'{path.name} 无法读取，请重新生成这段配音后再导出。') from e
-                with reader:
-                    current = reader.getparams()
-                    if params is None:
-                        params = current
-                        writer.setnchannels(current.nchannels)
-                        writer.setsampwidth(current.sampwidth)
-                        writer.setframerate(current.framerate)
-                    elif (current.nchannels, current.sampwidth, current.framerate) != (
-                            params.nchannels, params.sampwidth, params.framerate):
-                        raise RuntimeError(f'{path.name} 无法与其他配音合并，请使用“逐条音频”分别导出。')
-                    writer.writeframes(reader.readframes(reader.getnframes()))
-        return
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=target_path.parent, prefix=target_path.stem + '-', suffix=f'{suffix}.tmp', delete=False,
+        ) as handle:
+            temp_path = Path(handle.name)
 
-    with target_path.open('wb') as out:
-        for path in sources:
-            out.write(path.read_bytes())
+        if suffix == '.wav':
+            params = None
+            writer = None
+            try:
+                for path in sources:
+                    try:
+                        reader = wave.open(str(path), 'rb')
+                    except wave.Error as e:
+                        raise RuntimeError(
+                            f'{path.name} 无法读取，请重新生成这段配音后再导出。') from e
+                    with reader:
+                        current = reader.getparams()
+                        if params is None:
+                            params = current
+                            writer = wave.open(str(temp_path), 'wb')
+                            writer.setnchannels(current.nchannels)
+                            writer.setsampwidth(current.sampwidth)
+                            writer.setframerate(current.framerate)
+                        elif (current.nchannels, current.sampwidth, current.framerate) != (
+                                params.nchannels, params.sampwidth, params.framerate):
+                            raise RuntimeError(f'{path.name} 无法与其他配音合并，请使用“逐条音频”分别导出。')
+                        writer.writeframes(reader.readframes(reader.getnframes()))
+            finally:
+                if writer is not None:
+                    writer.close()
+        else:
+            with temp_path.open('wb') as out:
+                for path in sources:
+                    with path.open('rb') as src:
+                        shutil.copyfileobj(src, out)
+
+        temp_path.replace(target_path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 def _set_repeating_header(row):
     """把表头标记为跨页重复，长讲稿翻页后仍能看到列含义。"""

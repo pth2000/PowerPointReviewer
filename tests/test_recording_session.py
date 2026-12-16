@@ -9,7 +9,13 @@ from unittest.mock import Mock, patch
 from PySide6.QtCore import QCoreApplication, QEvent
 from qt_test_case import QtTestCase
 
-from app.presentation.session import PresentationSession as RecordingSession
+from app.presentation.session import (
+    PresentationSession as RecordingSession,
+)
+from app.presentation.session import (
+    SessionStartCancelled,
+    session_cancel_scope,
+)
 
 
 class RecordingSessionTests(unittest.TestCase):
@@ -47,6 +53,7 @@ class RecordingSessionTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def test_new_show_opens_copy_fullscreen_and_closes_only_owned_resources(self):
+        self.document.Saved = 0
         session = RecordingSession.start(self.source)
         copy = Path(self.application.Presentations.Open.call_args.args[0])
         self.assertNotEqual(copy, self.source)
@@ -57,6 +64,7 @@ class RecordingSessionTests(unittest.TestCase):
         self.assertEqual(self.settings.AdvanceMode, 1)
         self.assertEqual(self.settings.RangeType, 1)
         self.assertEqual(self.settings.ShowPresenterView, 0)
+        self.assertEqual(self.document.Saved, -1)
         self.assertEqual(self.application.AutomationSecurity, 1)
         self.assertEqual(self.adapter.source_path, str(self.source))
         self.assertTrue(session.refresh_window())
@@ -85,6 +93,7 @@ class RecordingSessionTests(unittest.TestCase):
 
     def test_disposable_copy_cannot_open_save_prompt_on_exit(self):
         session = RecordingSession.start(self.source)
+        self.assertEqual(self.document.Saved, -1)
         self.document.Saved = False
         self.view.Exit.side_effect = lambda: self.assertEqual(self.document.Saved, -1)
         self.document.Close.side_effect = lambda: self.assertEqual(self.document.Saved, -1)
@@ -93,6 +102,15 @@ class RecordingSessionTests(unittest.TestCase):
         self.document.Close.assert_called_once()
         self.document.Save.assert_not_called()
         self.assertEqual(self.source.read_bytes(), b'original presentation')
+
+    def test_playback_copy_keeps_presenter_view_and_clears_dirty_flag_immediately(self):
+        self.document.Saved = 0
+        self.settings.ShowPresenterView = -1
+        session = RecordingSession.start(self.source, reuse_open=True)
+        # 普通播放使用临时副本时不强制关闭演讲者视图，且启动后立刻清除 Saved 脏标记。
+        self.assertEqual(self.settings.ShowPresenterView, -1)
+        self.assertEqual(self.document.Saved, -1)
+        session.close(restore_position=False)
 
     def test_open_document_in_second_wps_instance_is_used_without_starting_another(self):
         idle = Mock()
@@ -317,6 +335,42 @@ class RecordingSessionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, '找不到'):
                 RecordingSession.start(self.source.with_name('missing.pptx'))
         launch.assert_not_called()
+
+    def test_cancel_scope_aborts_before_launching_office_or_copying(self):
+        with patch('win32com.client.DispatchEx') as launch:
+            with session_cancel_scope(lambda: True):
+                with self.assertRaises(SessionStartCancelled):
+                    RecordingSession.start(self.source)
+        launch.assert_not_called()
+        self.application.Presentations.Open.assert_not_called()
+
+    def test_cancel_scope_mid_launch_rolls_back_copy_security_and_owned_app(self):
+        cancelled = {'flag': False}
+        opened_copies = []
+
+        def open_and_cancel(path, *_args):
+            opened_copies.append(Path(path))
+            cancelled['flag'] = True
+            return self.document
+
+        self.application.Presentations.Open.side_effect = open_and_cancel
+        with session_cancel_scope(lambda: cancelled['flag']):
+            with self.assertRaises(SessionStartCancelled):
+                RecordingSession.start(self.source)
+        self.settings.Run.assert_not_called()
+        self.assertEqual(self.application.AutomationSecurity, 1)
+        self.document.Close.assert_called_once()
+        self.application.Quit.assert_called_once()
+        self.assertEqual(len(opened_copies), 1)
+        self.assertFalse(opened_copies[0].exists())
+
+    def test_reusing_running_app_skips_application_pid_lookup(self):
+        with patch('win32com.client.GetActiveObject', side_effect=self.application_for('PowerPoint.Application')), \
+             patch('app.presentation.session.application_pid') as pid_lookup:
+            session = RecordingSession.start(self.source)
+        pid_lookup.assert_not_called()
+        self.assertIsNone(session.owned_pid)
+        session.close()
 
 
 class AutomatedDialogTests(QtTestCase):

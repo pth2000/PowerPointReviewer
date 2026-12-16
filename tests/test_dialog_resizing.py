@@ -3,12 +3,13 @@
 from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QCoreApplication, QEvent, Qt
+from PySide6.QtGui import QKeyEvent
 from PySide6.QtTest import QTest
 from qt_test_case import QtTestCase
 
 from app.settings_store import AppSettings
 from ui.dialogs.audio_merge_dialog import AudioMergeDialog
-from ui.dialogs.hotkey_dialog import HotkeyDialog
+from ui.dialogs.hotkey_dialog import HotkeyDialog, HotkeyEdit
 from ui.dialogs.presentation_link_dialog import PresentationLinkDialog
 
 
@@ -33,6 +34,28 @@ class FormDialogResizeTests(QtTestCase):
         dialog = HotkeyDialog(AppSettings(), Mock())
         self.addCleanup(self.dispose, dialog)
         self.assert_fixed_form(dialog, 520)
+
+    def test_hotkey_edit_captures_alphanumeric_combos_and_clears_on_escape(self):
+        edit = HotkeyEdit()
+        self.addCleanup(edit.deleteLater)
+        edit.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier, ''))
+        self.assertEqual(edit.text(), 'Ctrl+A')
+        edit.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_0, Qt.KeyboardModifier.AltModifier, ''))
+        self.assertEqual(edit.text(), 'Alt+0')
+        edit.keyPressEvent(
+            QKeyEvent(
+                QEvent.Type.KeyPress,
+                Qt.Key.Key_9,
+                Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+                '',
+            )
+        )
+        self.assertEqual(edit.text(), 'Ctrl+Shift+9')
+        edit.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Control, Qt.KeyboardModifier.ControlModifier, ''))
+        edit.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_B, Qt.KeyboardModifier.NoModifier, 'b'))
+        self.assertEqual(edit.text(), 'Ctrl+Shift+9')
+        edit.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier, ''))
+        self.assertEqual(edit.text(), '')
 
     def test_merge_progress_does_not_stretch_cancel_button_or_text(self):
         with patch('ui.dialogs.audio_merge_dialog.AudioMergeTask') as task_type:

@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import tempfile
+import threading
 from pathlib import Path
 
 # edge_tts 会拉起 aiohttp，导入耗时可观，推迟到调用点。
@@ -34,6 +36,7 @@ DEFAULT_LOCALE = 'zh-CN'
 SEED_CATALOG_PATH = Path(__file__).with_name('edge_voices.json')
 
 _CATALOG: dict[str, list[str]] | None = None
+_CATALOG_LOCK = threading.Lock()
 
 
 # 音色目录
@@ -69,20 +72,33 @@ def _fetch_catalog_from_network(timeout: float = 8.0) -> dict[str, list[str]]:
     return catalog
 
 
-def _load_catalog_file(path) -> dict | None:
+def _load_catalog_file(path) -> dict[str, list[str]] | None:
     """读取并规范化音色目录 JSON；文件缺失或结构无效时返回 ``None``。"""
     try:
         with Path(path).open('r', encoding='utf-8') as f:
             data = json.load(f)
+        if not isinstance(data, dict) or not data:
+            return None
+        normalized: dict[str, list[str]] = {}
+        for k, vs in data.items():
+            if not isinstance(vs, list):
+                return None
+            key = str(k).strip()
+            names: list[str] = []
+            for v in vs:
+                if not isinstance(v, str):
+                    return None
+                item = v.strip()
+                if item:
+                    names.append(item)
+            if key and names:
+                normalized[key] = names
+        return normalized or None
     except FileNotFoundError:
         return None
     except Exception as e:
         print(f'[edge-tts] 音色目录读取失败 {Path(path).name}：{e}')
         return None
-
-    if isinstance(data, dict) and data:
-        return {str(k): [str(v) for v in vs] for k, vs in data.items()}
-    return None
 
 
 def load_catalog(force_refresh: bool = False) -> dict[str, list[str]]:
@@ -93,32 +109,54 @@ def load_catalog(force_refresh: bool = False) -> dict[str, list[str]]:
     """
     global _CATALOG
 
-    if _CATALOG is not None and not force_refresh:
-        return _CATALOG
-
     cache_path = paths.EDGE_VOICE_CACHE
     if not force_refresh:
-        for source in (cache_path, SEED_CATALOG_PATH):
-            data = _load_catalog_file(source)
-            if data:
-                _CATALOG = data
+        with _CATALOG_LOCK:
+            if _CATALOG is not None:
                 return _CATALOG
+            for source in (cache_path, SEED_CATALOG_PATH):
+                data = _load_catalog_file(source)
+                if data:
+                    _CATALOG = data
+                    return _CATALOG
 
     try:
         catalog = _fetch_catalog_from_network()
         if catalog:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            with cache_path.open('w', encoding='utf-8') as f:
-                json.dump(catalog, f, ensure_ascii=False, indent=2)
-            _CATALOG = catalog
+            with _CATALOG_LOCK:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                temp_path: Path | None = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        'w',
+                        encoding='utf-8',
+                        dir=cache_path.parent,
+                        prefix=f'.{cache_path.name}.',
+                        suffix='.tmp',
+                        delete=False,
+                    ) as f:
+                        temp_path = Path(f.name)
+                        json.dump(catalog, f, ensure_ascii=False, indent=2)
+                    temp_path.replace(cache_path)
+                except Exception:
+                    if temp_path is not None:
+                        temp_path.unlink(missing_ok=True)
+                    raise
+                _CATALOG = catalog
             print(f'[edge-tts] 已获取 {sum(len(v) for v in catalog.values())} 个音色，'
                   f'覆盖 {len(catalog)} 个语言地区')
-            return _CATALOG
+            return catalog
+        if force_refresh:
+            raise RuntimeError('未获取到可用音色列表，已保留当前音色目录。')
     except Exception as e:
+        if force_refresh:
+            raise
         print(f'[edge-tts] 获取音色列表失败，使用内置兜底列表：{e}')
 
-    _CATALOG = _build_fallback_catalog()
-    return _CATALOG
+    with _CATALOG_LOCK:
+        if _CATALOG is None:
+            _CATALOG = _build_fallback_catalog()
+        return _CATALOG
 
 
 def list_locales() -> list[str]:

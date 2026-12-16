@@ -164,9 +164,6 @@ class ExternalExchangeDialog(ThemedDialog):
         copy_btn = PrimaryPushButton('复制任务', page)
         copy_btn.clicked.connect(self._copy_export_text)
         actions.addWidget(copy_btn)
-        close_btn = PushButton('关闭', page)
-        close_btn.clicked.connect(self.reject)
-        actions.addWidget(close_btn)
         layout.addLayout(actions)
         self.stack.addWidget(page)
 
@@ -275,8 +272,8 @@ class ExternalExchangeDialog(ThemedDialog):
         if not path:
             return
         try:
-            content = Path(path).read_text(encoding='utf-8')
-        except OSError as exc:
+            content = Path(path).read_text(encoding='utf-8-sig')
+        except (OSError, UnicodeDecodeError) as exc:
             self._notify('error', '读取失败', str(exc))
             return
         self.import_edit.setPlainText(content)

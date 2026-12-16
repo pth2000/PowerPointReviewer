@@ -17,6 +17,8 @@ MAX_DELTAS = 10
 class MirroredUpdateManager:
     """按包在发布镜像间回退，保留 Velopack 的检查和安装行为。"""
 
+    supports_cancel = True
+
     def __init__(self, source, download_roots, locator=None):
         self.download_roots = [root.rstrip('/') for root in download_roots]
         if not self.download_roots:
@@ -37,8 +39,12 @@ class MirroredUpdateManager:
             info.DeltasToTarget = []
         return info
 
-    def download_updates(self, info, progress_callback=None):
+    def download_updates(self, info, progress_callback=None, *, cancelled=None):
         last_progress = -1
+
+        def check_cancelled():
+            if cancelled and cancelled():
+                raise InterruptedError('已取消下载更新')
 
         def progress(value):
             nonlocal last_progress
@@ -47,6 +53,7 @@ class MirroredUpdateManager:
                 progress_callback(value)
             last_progress = value
 
+        check_cancelled()
         pending = self.manager.get_update_pending_restart()
         if pending and pending.FileName == info.TargetFullRelease.FileName:
             self.manager.download_updates(info, progress)
@@ -67,29 +74,39 @@ class MirroredUpdateManager:
                 try:
                     downloaded = 0
                     for asset in deltas:
+                        check_cancelled()
                         self._download_asset(
                             asset,
                             Path(folder),
                             lambda size, completed=downloaded: progress(
                                 70 * (completed + size) / max(1, total)
                             ),
+                            cancelled=cancelled,
                         )
                         downloaded += asset.Size
+                    check_cancelled()
                     local.download_updates(info, lambda value: progress(70 + 0.3 * value))
                     progress(100)
                     return
+                except InterruptedError:
+                    raise
                 except Exception as error:
                     logger.warning('增量更新失败，改用完整包：%s', error)
 
+            check_cancelled()
             target = info.TargetFullRelease
             self._download_asset(
-                target, Path(folder), lambda size: progress(90 * size / max(1, target.Size))
+                target,
+                Path(folder),
+                lambda size: progress(90 * size / max(1, target.Size)),
+                cancelled=cancelled,
             )
+            check_cancelled()
             full = velopack.UpdateInfo(target, [], info.IsDowngrade)
             local.download_updates(full, lambda value: progress(90 + 0.1 * value))
         progress(100)
 
-    def _download_asset(self, asset, folder: Path, progress):
+    def _download_asset(self, asset, folder: Path, progress, *, cancelled=None):
         kind = asset.Type.lower()
         if kind not in ('full', 'delta'):
             raise ValueError('更新包类型不正确')
@@ -98,23 +115,34 @@ class MirroredUpdateManager:
             raise ValueError('更新包文件名不正确')
         path = folder / asset.FileName
         for root in self.download_roots:
+            if cancelled and cancelled():
+                raise InterruptedError('已取消下载更新')
             url = f'{root}/v{quote(asset.Version, safe="")}/{quote(asset.FileName, safe="")}'
             try:
-                self._download_url(url, path, asset, progress)
+                self._download_url(url, path, asset, progress, cancelled=cancelled)
                 return
+            except InterruptedError:
+                path.unlink(missing_ok=True)
+                raise
             except (requests.RequestException, ValueError) as error:
                 path.unlink(missing_ok=True)
                 logger.warning('更新包下载或校验失败（%s）：%s', url, error)
         raise RuntimeError('暂时无法取得有效更新包，请稍后重试。')
 
     @staticmethod
-    def _download_url(url, path, asset, progress):
+    def _download_url(url, path, asset, progress, *, cancelled=None):
+        if cancelled and cancelled():
+            raise InterruptedError('已取消下载更新')
         sha1, sha256 = hashlib.sha1(), hashlib.sha256()
         size = 0
         with requests.get(url, stream=True, timeout=(10, 60)) as response:
             response.raise_for_status()
+            if cancelled and cancelled():
+                raise InterruptedError('已取消下载更新')
             with path.open('wb') as handle:
                 for chunk in response.iter_content(chunk_size=64 * 1024):
+                    if cancelled and cancelled():
+                        raise InterruptedError('已取消下载更新')
                     if not chunk:
                         continue
                     size += len(chunk)

@@ -14,11 +14,14 @@ from app.presentation.com_window import slideshow_hwnd
 _PROCESSES = {'PowerPoint': {'powerpnt.exe'}, 'WPS 演示': {'wps.exe', 'wpp.exe'}}
 
 
-def list_presentations(*, fullscreen_only=True, capture_window=None):
+def list_presentations(*, fullscreen_only=True, capture_window=None, applications_cache=None):
     if sys.platform != 'win32' or not ensure_com():
         return []
     result = []
-    for prog_id, provider, application in running_applications():
+    applications = list(running_applications())
+    if applications_cache is not None:
+        applications_cache['items'] = applications
+    for prog_id, provider, application in applications:
         try:
             count = int(application.SlideShowWindows.Count)
         except Exception:
@@ -74,6 +77,33 @@ class PresentationControl:
             except RuntimeError:
                 pass  # Retain the COM show so the user can explicitly select a window.
 
+    @classmethod
+    def from_marshaled(cls, window, application, metadata: dict):
+        """在界面线程复用后台已读取的元数据与解封后的 COM 对象，减少主线程 COM 往返。"""
+        instance = cls.__new__(cls)
+        instance.window = window
+        instance.application = application
+        instance.require_fullscreen = bool(metadata['require_fullscreen'])
+        instance.provider = str(metadata['provider'])
+        instance.presentation = window.Presentation
+        instance.name = str(metadata['name'])
+        instance.path = str(metadata['path'])
+        instance.slide_count = int(metadata['slide_count'])
+        instance.slide_size = QSizeF(metadata['slide_size'])
+        instance.hwnd = 0
+        instance.target = {}
+        instance.auto_target = {}
+        instance.capture_mode = 'auto'
+        instance.prog_id = str(metadata['prog_id'])
+        instance.show_index = int(metadata['show_index'])
+        instance.original_advance_mode = None
+        instance.viewport_hwnd = int(metadata.get('viewport_hwnd') or 0)
+        instance.click_index = None
+        instance.indexed_clicks = False
+        if metadata.get('source_path'):
+            instance.source_path = str(metadata['source_path'])
+        return instance
+
     def matches_source(self, source):
         return (source and Path(source).suffix.lower() in ('.ppt', '.pptx')
                 and Path(source).resolve() == Path(getattr(self, 'source_path', self.path)).resolve())
@@ -88,6 +118,9 @@ class PresentationControl:
                     active = windows.Item(index)
                     if active._oleobj_ == self.window._oleobj_:
                         self.show_index = index
+                        # PowerPoint 派发 OnSlideShowEnd 时窗口壳可能仍在集合中，但 Presentation 已失效。
+                        if active.Presentation is None:
+                            return False
                         return not self.require_fullscreen or bool(active.IsFullScreen)
                 return False
             return ((not self.require_fullscreen or bool(self.window.IsFullScreen))
@@ -195,8 +228,12 @@ class PresentationControl:
     def _reset_clicks(self):
         self.click_index = None
         try:
-            self.window.View.GetClickCount()
-            self.click_index = max(0, int(self.window.View.GetClickIndex()))
+            count = int(self.window.View.GetClickCount())
+            click = int(self.window.View.GetClickIndex())
+            if count < 0:
+                self.indexed_clicks = False
+                return
+            self.click_index = click
             self.indexed_clicks = True
         except Exception:
             self.indexed_clicks = False
@@ -204,22 +241,42 @@ class PresentationControl:
             # WPS 以进入页面后的索引表示起始动画状态。GotoSlide(..., True)
             # 已复位页面；GotoClick(0) 在部分版本会阻塞自动化接口。
             return
-        if self.indexed_clicks and self.click_index:
-            # WPS can retain the old click state even after GotoSlide(..., True).
+        if self.indexed_clicks and self.click_index != 0:
+            # 复位非 0 点击状态（含页首自动动画被撤回至 -1）。
             self.window.View.GotoClick(0)
-            self.click_index = max(0, int(self.window.View.GetClickIndex()))
-            if self.click_index:
+            self.click_index = int(self.window.View.GetClickIndex())
+            if self.click_index != 0:
                 raise RuntimeError('无法复位本页动画，请重新启动放映后再录制。')
+
+    def slideshow_window_hwnd(self) -> int:
+        """返回当前放映窗口句柄，用于多屏下定位悬浮控制条与前台判定。"""
+        hwnd = int(self.hwnd or self.viewport_hwnd or 0)
+        if not hwnd and sys.platform == 'win32':
+            try:
+                hwnd = int(slideshow_hwnd(self.window) or 0)
+            except Exception:
+                hwnd = 0
+            if hwnd:
+                self.viewport_hwnd = hwnd
+        return hwnd
 
     def resume_background(self):
         """恢复失活后暂停的全屏放映，避免激活窗口而打断软件操作。"""
         if self.provider != 'PowerPoint':
             return
         try:
-            if bool(self.window.IsFullScreen) and int(self.window.View.State) == 2:
-                # 再次 Run 可恢复现有放映，保留当前页和点击位置；
-                # 直接写 View.State 在失活的全屏放映中可能仍保持暂停。
-                self.presentation.SlideShowSettings.Run()
+            if not (bool(self.window.IsFullScreen) and int(self.window.View.State) == 2):
+                return
+            if sys.platform == 'win32':
+                show_hwnd = self.slideshow_window_hwnd()
+                if show_hwnd:
+                    # 仅在放映窗口失活时静默恢复；若放映窗口自身处于前台，避免干预用户手动暂停。
+                    foreground = int(window_target._user32.GetForegroundWindow() or 0)
+                    if foreground == show_hwnd:
+                        return
+            # 再次 Run 可恢复现有放映，保留当前页和点击位置；
+            # 直接写 View.State 在失活的全屏放映中可能仍保持暂停。
+            self.presentation.SlideShowSettings.Run()
         except Exception:
             pass  # 调用方随后核对实际状态，恢复失败时给出暂停提示。
 
@@ -275,7 +332,7 @@ class PresentationControl:
             view.GotoSlide(page, True)
             self._reset_clicks()
         elif self.indexed_clicks:
-            if max(0, int(view.GetClickIndex())) != self.click_index:
+            if int(view.GetClickIndex()) != self.click_index:
                 raise RuntimeError('放映动画的点击位置已改变，请勿在录制期间手动点击。')
             target = self.click_index + 1
             count = int(view.GetClickCount())

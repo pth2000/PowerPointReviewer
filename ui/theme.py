@@ -13,7 +13,16 @@ import weakref
 from functools import cmp_to_key
 
 from PySide6.QtCore import QCollator, QEvent, QLocale, QObject, QPoint, QPointF, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetricsF, QImage, QPainter, QPalette
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontDatabase,
+    QFontMetricsF,
+    QIcon,
+    QImage,
+    QPainter,
+    QPalette,
+)
 from PySide6.QtWidgets import (
     QAbstractButton,
     QApplication,
@@ -22,11 +31,15 @@ from PySide6.QtWidgets import (
     QLabel,
     QLayout,
     QListWidgetItem,
+    QStyle,
+    QStyleFactory,
     QToolButton,
     QWidget,
 )
 from qfluentwidgets import (
     ColorDialog,
+    FluentIcon,
+    FluentIconBase,
     IconWidget,
     InfoBadge,
     PrimaryDropDownPushButton,
@@ -35,6 +48,7 @@ from qfluentwidgets import (
     PrimarySplitPushButton,
     PrimarySplitToolButton,
     PrimaryToolButton,
+    PushButton,
     RoundMenu,
     StrongBodyLabel,
     Theme,
@@ -45,8 +59,12 @@ from qfluentwidgets import (
     setTheme,
 )
 from qfluentwidgets.common.config import qconfig
-from qfluentwidgets.common.icon import drawIcon
+from qfluentwidgets.common.icon import Icon, drawIcon
 from qfluentwidgets.common.style_sheet import ThemeColor, updateStyleSheet
+from qfluentwidgets.components.widgets.button import (
+    PrimaryDropDownButtonBase,
+    PrimarySplitDropButton,
+)
 from shiboken6 import isValid
 
 from app import paths
@@ -263,8 +281,10 @@ def apply_theme(mode: str, color: str):
     """
     disable_dark_color_boost()
     align_fluent_shadows()
+    patch_fluent_styles()
     patch_fluent_menus()
     patch_fluent_badges()
+    patch_accent_button_icons()
     target_mode = _MODE_MAP.get(str(mode), Theme.AUTO)
     target_color = QColor(normalize_color(color))
     color_changed = qconfig.get(qconfig.themeColor) != target_color
@@ -617,21 +637,78 @@ def wrap_title_with_help(layout, title: QWidget, help_text: str = ''):
     return row, icon
 
 
-# 深色模式会把强调色按钮文字改黑；应用统一使用白字以保持对比度。
+# 深色模式会把强调色按钮的文字和图标改黑；应用保留饱和强调色，统一使用白色文字与白色图标。
 ACCENT_BUTTON_TYPES = (
     PrimaryPushButton, PrimarySplitPushButton, PrimaryToolButton,
     PrimaryDropDownPushButton, PrimaryDropDownToolButton, PrimarySplitToolButton,
 )
 
-_ACCENT_TEXT_RULE = '\n'.join((
-    '',
-    '/* app-accent-text */',
-    'PrimaryPushButton, PrimarySplitPushButton, PrimaryToolButton,',
-    'PrimaryDropDownPushButton, PrimaryDropDownToolButton, PrimarySplitToolButton {',
-    '    color: white;',
-    '}',
-    '',
-))
+_ACCENT_RULE_MARKER = '/* app-accent-text */'
+
+
+def _accent_text_rule() -> str:
+    divider = ThemeColor.LIGHT_3.color().name()
+    return '\n'.join((
+        '',
+        _ACCENT_RULE_MARKER,
+        'PrimaryPushButton, PrimarySplitPushButton, PrimaryToolButton,',
+        'PrimaryDropDownPushButton, PrimaryDropDownToolButton, PrimarySplitToolButton {',
+        '    color: white;',
+        '}',
+        'PrimaryPushButton:pressed, PrimarySplitPushButton:pressed, PrimaryToolButton:pressed,',
+        'PrimaryDropDownPushButton:pressed, PrimaryDropDownToolButton:pressed, PrimarySplitToolButton:pressed {',
+        '    color: rgba(255, 255, 255, 0.78);',
+        '}',
+        '#primarySplitPushButton:enabled, #primarySplitToolButton:enabled {',
+        f'    border-right: 1px solid {divider};',
+        '}',
+        '',
+    ))
+
+_accent_icons_patched = False
+
+
+def patch_accent_button_icons():
+    """幂等修正强调色按钮在深色模式下把图标和下拉箭头反色为黑色的问题。"""
+    global _accent_icons_patched
+    if _accent_icons_patched:
+        return
+
+    def _resolve_white(icon):
+        if isinstance(icon, FluentIconBase):
+            return icon.icon(Theme.DARK)
+        if isinstance(icon, Icon):
+            return icon.fluentIcon.icon(Theme.DARK)
+        return icon
+
+    def _primary_push_draw_icon(self, icon, painter, rect, state=QIcon.State.Off):
+        if not self.isEnabled():
+            painter.setOpacity(0.786 if isDarkTheme() else 0.9)
+        PushButton._drawIcon(self, _resolve_white(icon), painter, rect, state)
+
+    def _primary_tool_draw_icon(self, icon, painter, rect, state=QIcon.State.Off):
+        if not self.isEnabled():
+            painter.setOpacity(0.786 if isDarkTheme() else 0.9)
+        return drawIcon(_resolve_white(icon), painter, rect, state)
+
+    def _primary_split_drop_draw_icon(self, icon, painter, rect):
+        rect.translate(0, self.arrowAni.y if self.isEnabled() else 0)
+        if self.isPressed:
+            painter.setOpacity(0.7)
+        elif self.isHover:
+            painter.setOpacity(0.9)
+        else:
+            painter.setOpacity(1)
+        PrimaryToolButton._drawIcon(self, _resolve_white(icon), painter, rect)
+
+    def _primary_dropdown_draw_icon(self, painter, rect):
+        FluentIcon.ARROW_DOWN.render(painter, rect, Theme.DARK)
+
+    PrimaryPushButton._drawIcon = _primary_push_draw_icon
+    PrimaryToolButton._drawIcon = _primary_tool_draw_icon
+    PrimarySplitDropButton._drawIcon = _primary_split_drop_draw_icon
+    PrimaryDropDownButtonBase._drawDropDownIcon = _primary_dropdown_draw_icon
+    _accent_icons_patched = True
 
 _widget_patcher = None
 
@@ -646,14 +723,17 @@ def _patch_native_label(widget):
 
 
 def _patch_accent_button(widget):
-    """将白字规则追加到强调色按钮自身的样式表。
+    """将白字与分割线规则追加到强调色按钮自身的样式表，并在主题色变化时同步刷新。
 
     应用级样式表优先级不足以覆盖组件的 ``color: black``，必须修改控件级样式。
     """
+    rule = _accent_text_rule()
     style = widget.styleSheet()
-    if 'app-accent-text' in style:
+    if style.endswith(rule):
         return
-    widget.setStyleSheet(style + _ACCENT_TEXT_RULE)
+    marker_idx = style.find(_ACCENT_RULE_MARKER)
+    base = style[:marker_idx].rstrip('\n') if marker_idx >= 0 else style
+    widget.setStyleSheet(base + rule)
 
 
 def _use_point_font(widget):
@@ -792,6 +872,94 @@ def align_fluent_shadows():
         if getattr(module, 'QGraphicsDropShadowEffect', None) is QGraphicsDropShadowEffect:
             module.QGraphicsDropShadowEffect = AlignedDropShadowEffect
     _shadows_aligned = True
+
+
+_styles_patched = False
+_SHARED_FACTORY_STYLES: dict[str, QStyle] = {}
+_FLUENT_DYNAMIC_STYLE_MODULES = (
+    'qfluentwidgets.common.style_sheet',
+    'qfluentwidgets.components.widgets.command_bar',
+    'qfluentwidgets.components.widgets.line_edit',
+    'qfluentwidgets.components.widgets.table_view',
+    'qfluentwidgets.components.widgets.tree_view',
+)
+
+
+def _shared_factory_style(name: str, *, adopt: QStyle | None = None):
+    """缓存按名称创建的共享 QStyle 并挂到 QApplication，避免 setStyle 后被立即回收成悬空指针。"""
+    key = str(name).lower()
+    cached = _SHARED_FACTORY_STYLES.get(key)
+    if cached is not None and isValid(cached):
+        return cached
+    style = adopt if (adopt is not None and isValid(adopt)) else QStyleFactory.create(name)
+    if style is not None:
+        app = QApplication.instance()
+        if app is not None and style.parent() is None:
+            style.setParent(app)
+        _SHARED_FACTORY_STYLES[key] = style
+    return style
+
+
+def patch_fluent_styles():
+    """幂等修正 qfluentwidgets 向 setStyle 传入临时无主 QStyle 导致 PySide6 立即释放的崩溃缺陷。"""
+    global _styles_patched
+    if _styles_patched:
+        return
+
+    from qfluentwidgets.common import style_sheet as fluent_style_sheet
+    from qfluentwidgets.components.widgets import menu as fluent_menu
+
+    orig_update_dynamic_style = getattr(fluent_style_sheet, 'updateDynamicStyle', None)
+    qt_version = getattr(fluent_style_sheet, 'QT_VERSION', (0, 0, 0))
+
+    def _safe_update_dynamic_style(widget: QWidget):
+        if sys.platform != 'win32' or qt_version < (6, 8, 0):
+            widget.setStyle(QApplication.style())
+            return
+        style = _shared_factory_style('windowsvista')
+        widget.setStyle(style if style is not None else QApplication.style())
+
+    if callable(orig_update_dynamic_style):
+        fluent_style_sheet.updateDynamicStyle = _safe_update_dynamic_style
+        for mod_name in _FLUENT_DYNAMIC_STYLE_MODULES:
+            try:
+                module = importlib.import_module(mod_name)
+            except Exception:
+                continue
+            if getattr(module, 'updateDynamicStyle', None) is orig_update_dynamic_style:
+                module.updateDynamicStyle = _safe_update_dynamic_style
+        for mod_name, module in list(sys.modules.items()):
+            if not mod_name.startswith('qfluentwidgets.') or module is None:
+                continue
+            if getattr(module, 'updateDynamicStyle', None) is orig_update_dynamic_style:
+                module.updateDynamicStyle = _safe_update_dynamic_style
+
+    def _wrap_menu_set_style(cls):
+        orig_set_style = cls.setStyle
+
+        def _safe_set_style(self, style):
+            if (
+                style is not None
+                and isValid(style)
+                and style is not QApplication.style()
+                and style.parent() is None
+            ):
+                style_name = style.objectName().lower()
+                if style_name in ('fusion', 'windowsvista'):
+                    shared = _shared_factory_style(style_name, adopt=style)
+                    if shared is not None:
+                        style = shared
+                else:
+                    style.setParent(self)
+            return orig_set_style(self, style)
+
+        cls.setStyle = _safe_set_style
+
+    _wrap_menu_set_style(fluent_menu.RoundMenu)
+    if hasattr(fluent_menu, 'DWMMenu'):
+        _wrap_menu_set_style(fluent_menu.DWMMenu)
+
+    _styles_patched = True
 
 
 _menus_patched = False
@@ -1001,6 +1169,10 @@ def _patch_widgets():
             _patch_widget(widget)
         _widget_patcher = _WidgetPatcher()
         app.installEventFilter(_widget_patcher)
+    else:
+        for widget in app.allWidgets():
+            if isinstance(widget, ACCENT_BUTTON_TYPES):
+                _patch_accent_button(widget)
 
 # 强调色派生规则
 
@@ -1050,3 +1222,7 @@ def disable_dark_color_boost():
         _boost_disabled = True
     except Exception as e:
         print(f'[主题] 未能取消深色模式提亮，将沿用默认行为：{e}')
+
+
+# 模块导入即启用样式所有权补丁，覆盖未调用 apply_theme() 前构造的菜单与输入控件。
+patch_fluent_styles()

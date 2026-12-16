@@ -307,3 +307,49 @@ class SlidePreviewTests(QtTestCase):
         self.wait(lambda: self.preview.message.startswith('文稿正在更新'))
         self.assertFalse(self.preview._loading)
         self.assertEqual(len(self.opens), 2)
+
+
+class SlidePreviewTaskTests(QtTestCase):
+    def test_slide_preview_task_retries_when_document_switches_during_open(self):
+        from PySide6.QtCore import Qt
+
+        from tasks.slide_preview_task import SlidePreviewTask
+
+        key_a = ('deck_a.pptx', 1, 100, 1, 'auto')
+        key_b = ('deck_b.pptx', 2, 200, 2, 'auto')
+        task = SlidePreviewTask(key_a)
+        opened: list[str] = []
+        exported: list[tuple[str, int]] = []
+
+        with tempfile.TemporaryDirectory() as folder:
+            img_path = Path(folder) / 'slide.png'
+            img = QImage(4, 4, QImage.Format.Format_ARGB32)
+            img.fill(Qt.GlobalColor.white)
+            self.assertTrue(img.save(str(img_path)))
+
+            class _FakeReader:
+                def __init__(self, name):
+                    self.name = name
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def export(self, page):
+                    exported.append((self.name, page))
+                    task.cancel()
+                    return img_path
+
+            def fake_open(path, *_args, **_kwargs):
+                opened.append(path.name)
+                if path.name == 'deck_a.pptx':
+                    task.request(key_b)
+                return _FakeReader(path.name)
+
+            with patch('tasks.slide_preview_task.open_slide_images', side_effect=fake_open):
+                task.run()
+
+        self.assertEqual(opened, ['deck_a.pptx', 'deck_b.pptx'])
+        self.assertEqual(exported, [('deck_b.pptx', 2)])

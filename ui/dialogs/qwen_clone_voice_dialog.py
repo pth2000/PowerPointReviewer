@@ -119,10 +119,6 @@ class QwenCloneVoiceDialog(ThemedDialog):
         self.use_button.clicked.connect(self.use_selected_voice)
         action_row.addWidget(self.use_button)
 
-        self.cancel_button = PushButton('关闭', self)
-        self.cancel_button.clicked.connect(self.reject)
-        action_row.addWidget(self.cancel_button)
-
         main_layout.addLayout(action_row)
 
         self._load_current_settings()

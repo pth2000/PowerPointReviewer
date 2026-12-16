@@ -1,6 +1,5 @@
 """读取已保存的幻灯片画面，复用干净文稿或独立加载保存内容。"""
 
-import ctypes
 import logging
 import shutil
 import sys
@@ -12,6 +11,7 @@ from PySide6.QtGui import QImageReader
 from app.presentation.com import (
     application_candidates,
     application_pid,
+    com_apartment,
     ordered_prog_ids,
     running_applications,
 )
@@ -23,26 +23,6 @@ class SlideRenderCancelled(Exception):
 
 class SlideSourceChanged(RuntimeError):
     """复用的文稿已关闭、改名或产生未保存修改，需要重新选择读取来源。"""
-
-
-@contextmanager
-def _com_apartment():
-    """平衡本次 COM 初始化，不撤销调用线程已有的初始化或连接。"""
-    ole32 = ctypes.WinDLL('ole32')
-    initialize = ole32.CoInitializeEx
-    initialize.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-    initialize.restype = ctypes.c_long
-    uninitialize = ole32.CoUninitialize
-    uninitialize.argtypes = []
-    uninitialize.restype = None
-    result = initialize(None, 2)  # COINIT_APARTMENTTHREADED
-    if result < 0 and result != -2147417850:  # RPC_E_CHANGED_MODE：沿用调用线程已有的模式。
-        raise OSError(f'无法初始化演示软件连接：0x{result & 0xffffffff:08X}')
-    try:
-        yield
-    finally:
-        if result >= 0:
-            uninitialize()
 
 
 def _is_saved_source(presentation, source):
@@ -152,7 +132,7 @@ def open_slide_images(source, directory, width, height, *, cancelled=None, prefe
 
     directory.mkdir(parents=True, exist_ok=True)
     check_cancelled()
-    with _com_apartment():
+    with com_apartment():
         original_pids = set(win32process.EnumProcesses())
         errors = []
         opened_application = False

@@ -411,10 +411,6 @@ class AIStudioDialog(ThemedDialog):
         self.summary_label = ElidedCaptionLabel('', self.footer_host)
         ft.addWidget(self.summary_label, 1)
 
-        self.close_btn = PushButton('关闭', self.footer_host)
-        self.close_btn.clicked.connect(self.reject)
-        ft.addWidget(self.close_btn)
-
         self.apply_btn = PrimaryPushButton(FluentIcon.ACCEPT, '应用到讲稿', self.footer_host)
         self.apply_btn.clicked.connect(self._apply_changes)
         ft.addWidget(self.apply_btn)
@@ -1255,7 +1251,7 @@ class AIStudioDialog(ThemedDialog):
     # ---- 分段试听 ----
 
     def _start_audition(self, text: str, label: str):
-        if self._preview is None or not text.strip():
+        if self._preview is None or self._preview.busy() or not text.strip():
             return
         if self._preview.playing():
             self._preview.stop()

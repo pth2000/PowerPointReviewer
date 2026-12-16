@@ -20,10 +20,13 @@ class UpdateCheckTask(QThread):
             try:
                 manager = updater.create_manager(index)
                 if manager is None:
-                    self.checked.emit('unmanaged', None)
+                    if not self.isInterruptionRequested():
+                        self.checked.emit('unmanaged', None)
                     return
                 info = manager.check_for_updates()
             except Exception as e:
+                if self.isInterruptionRequested():
+                    return
                 get_logger().warning('检查更新失败：%s', updater.source_name(index), exc_info=True)
                 errors.append(f'{updater.source_name(index)}：{e}')
                 continue
@@ -32,7 +35,8 @@ class UpdateCheckTask(QThread):
             updater.use_source(index)
             self.checked.emit('available' if info else 'latest', info)
             return
-        self.checked.emit('error', '；'.join(errors) or '未知错误')
+        if not self.isInterruptionRequested():
+            self.checked.emit('error', '；'.join(errors) or '未知错误')
 
 
 class UpdateDownloadTask(QThread):
@@ -47,10 +51,25 @@ class UpdateDownloadTask(QThread):
 
     def run(self):
         try:
-            updater.create_manager().download_updates(
-                self.info, lambda value: self.progress.emit(int(value)))
+            manager = updater.create_manager()
+            if manager is None:
+                if not self.isInterruptionRequested():
+                    self.downloaded.emit(self.info, '当前运行方式不支持在线更新。')
+                return
+            kwargs = {'cancelled': self.isInterruptionRequested} if getattr(manager, 'supports_cancel', False) else {}
+            manager.download_updates(
+                self.info,
+                lambda value: self.progress.emit(int(value)),
+                **kwargs,
+            )
+        except InterruptedError:
+            return
         except Exception as e:
+            if self.isInterruptionRequested():
+                return
             get_logger().exception('下载更新失败')
             self.downloaded.emit(self.info, str(e))
+            return
+        if self.isInterruptionRequested():
             return
         self.downloaded.emit(self.info, '')

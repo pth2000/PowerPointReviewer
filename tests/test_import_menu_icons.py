@@ -136,6 +136,41 @@ class ImportIconTests(QtTestCase):
                     self.assertLess(normal[3], round((slot.bottom() + 1) * ratio) - 1)
                     self.assertGreaterEqual(normal[3] - normal[1] + 1, 10 * ratio)
 
+    def test_icon_menu_renders_light_icons_in_dark_theme_for_all_actions(self):
+        enabled = QStyle.StateFlag.State_Enabled | QStyle.StateFlag.State_Active
+        view = self.menu.view
+        delegate = view.itemDelegate()
+
+        for appearance, bg, expect_light in (('light', Qt.GlobalColor.white, False),
+                                             ('dark', Qt.GlobalColor.black, True)):
+            theme.apply_theme(appearance, theme.DEFAULT_COLOR)
+            self.qt.processEvents()
+            for row in range(view.count()):
+                with self.subTest(appearance=appearance, row=row):
+                    index = view.model().index(row, 0)
+                    option = QStyleOptionViewItem()
+                    option.initFrom(view)
+                    option.widget = view
+                    option.rect = QRect(0, 0, 240, 28)
+                    option.decorationSize = view.iconSize()
+                    option.state = enabled
+                    delegate.initStyleOption(option, index)
+                    slot = view.style().subElementRect(QStyle.SubElement.SE_ItemViewItemDecoration, option, view)
+                    image = QImage(240, 28, QImage.Format.Format_ARGB32)
+                    image.fill(bg)
+                    painter = QPainter(image)
+                    delegate.paint(painter, option, index)
+                    painter.end()
+                    pixels = [
+                        image.pixelColor(x, y).lightness()
+                        for y in range(slot.top(), slot.bottom() + 1)
+                        for x in range(slot.left(), slot.right() + 1)
+                    ]
+                    if expect_light:
+                        self.assertTrue(any(level > 200 for level in pixels), f'深色模式下第 {row} 项图标未绘制为白色')
+                    else:
+                        self.assertTrue(any(level < 100 for level in pixels), f'浅色模式下第 {row} 项图标未绘制为深色')
+
     def test_press_does_not_trigger_until_release_and_disabled_action_stays_disabled(self):
         action = self.menu.actions()[0]
         callback = Mock()

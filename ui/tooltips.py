@@ -62,7 +62,12 @@ class FluentToolTips(QObject):
             if any(isinstance(item, ItemViewToolTipDelegate) for item in filters):
                 return 'item'
             if widget.toolTip():
-                return 'widget' if filters and widget.isEnabled() else None
+                if filters and (
+                    widget.isEnabled()
+                    or any(getattr(item, 'handles_disabled_tooltips', False) for item in filters)
+                ):
+                    return 'widget'
+                return None
             if widget.isWindow():
                 break
             widget = widget.parentWidget()
@@ -173,6 +178,13 @@ class FluentToolTips(QObject):
                     QEvent.Type.KeyPress, QEvent.Type.Wheel):
             self.hide()
         if not isinstance(obj, QWidget) or not isValid(obj) or isinstance(obj.window(), ToolTip):
+            return False
+        if getattr(obj.window(), '_no_global_tooltips', False):
+            # 透明无焦点悬浮窗自管顶层提示，避免全局提示在父窗上创建子 ToolTip 触发原生子窗口提升。
+            if kind in (QEvent.Type.Enter, QEvent.Type.ToolTip):
+                self.hide()
+            elif kind == QEvent.Type.ToolTipChange:
+                self._refresh_local_text(obj)
             return False
         if kind == QEvent.Type.ToolTipChange:
             self._refresh_local_text(obj)

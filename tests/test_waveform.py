@@ -78,6 +78,26 @@ class WaveformDataTests(unittest.TestCase):
             read_waveform(self.path, cancelled=lambda: True)
         self.path.unlink()
 
+    def test_decode_ensure_qt_app_rejects_worker_thread_when_no_app(self):
+        import threading
+
+        from app.audio import decode as audio_decode
+
+        errors: list[Exception] = []
+
+        def worker():
+            try:
+                with patch('app.audio.decode.QCoreApplication.instance', return_value=None):
+                    audio_decode._ensure_qt_app()
+            except Exception as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join(timeout=5)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], RuntimeError)
+
 
 class WaveformWidgetTests(QtTestCase):
     def setUp(self):

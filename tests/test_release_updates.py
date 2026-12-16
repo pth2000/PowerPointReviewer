@@ -131,6 +131,65 @@ class ReleasePayloadTests(unittest.TestCase):
                 release.publish_gitee('1.6.3', 'v1.6.3', 'notes', 'master', False)
         self.assertNotIn(release.FEED_NAME, [call.args[1].name for call in upload.call_args_list])
 
+    def test_preflight_and_verify_honor_skip_targets(self):
+        notes = self.root / 'notes.md'
+        notes.write_text('release notes', encoding='utf-8')
+        git_results = {
+            ('rev-parse', '--abbrev-ref', 'HEAD'): 'master',
+            ('status', '--porcelain'): '',
+            ('rev-parse', 'v1.6.3^{commit}'): 'deadbeef',
+            ('rev-parse', 'HEAD'): 'deadbeef',
+            ('ls-remote', 'origin', 'refs/tags/v1.6.3'): 'deadbeef\trefs/tags/v1.6.3',
+        }
+        def fake_git(*args):
+            return git_results[args]
+
+        with patch.object(release, 'git', side_effect=fake_git), \
+             patch.object(release, 'github_tag_commit', return_value='deadbeef') as gh_tag, \
+             patch.object(release, 'gitee_releases') as gitee_list, \
+             patch.dict('os.environ', {'GITHUB_TOKEN': 'gh-demo'}, clear=True):
+            problems = release.collect_problems('1.6.3', 'v1.6.3', notes, skip_gitee=True)
+        self.assertEqual(problems, [])
+        gh_tag.assert_called_once_with('v1.6.3')
+        gitee_list.assert_not_called()
+
+        with patch.object(release, 'git', side_effect=fake_git), \
+             patch.object(release, 'github_tag_commit') as gh_tag2, \
+             patch.object(release, 'gitee_usage', return_value=0), \
+             patch.object(release, 'gitee_releases', return_value=[]), \
+             patch.dict('os.environ', {'GITEE_TOKEN': 'gitee-demo'}, clear=True):
+            problems = release.collect_problems('1.6.3', 'v1.6.3', notes, skip_github=True)
+        self.assertEqual(problems, [])
+        gh_tag2.assert_not_called()
+
+        with patch('release.requests.get') as req_get:
+            release.verify('1.6.3', 'v1.6.3', skip_gitee=True, skip_github=True)
+        req_get.assert_not_called()
+
+    def test_file_limit_rejects_oversized_portable_zip_in_preflight_and_publish_gitee(self):
+        notes = self.root / 'notes.md'
+        notes.write_text('release notes', encoding='utf-8')
+        git_results = {
+            ('rev-parse', '--abbrev-ref', 'HEAD'): 'master',
+            ('status', '--porcelain'): '',
+            ('rev-parse', 'v1.6.3^{commit}'): 'deadbeef',
+            ('rev-parse', 'HEAD'): 'deadbeef',
+            ('ls-remote', 'origin', 'refs/tags/v1.6.3'): 'deadbeef\trefs/tags/v1.6.3',
+        }
+        with patch.object(release, 'FILE_LIMIT', 4), \
+             patch.object(release, 'git', side_effect=lambda *args: git_results[args]), \
+             patch.object(release, 'gitee_usage', return_value=0), \
+             patch.object(release, 'gitee_releases', return_value=[]), \
+             patch.dict('os.environ', {'GITEE_TOKEN': 'gitee-demo'}, clear=True):
+            problems = release.collect_problems('1.6.3', 'v1.6.3', notes, skip_github=True)
+        self.assertTrue(any(release.PORTABLE_NAME in item and '上限' in item for item in problems))
+
+        with patch.object(release, 'FILE_LIMIT', 4), \
+             patch.object(release, 'gitee_create_release') as create:
+            with self.assertRaisesRegex(RuntimeError, '单文件上限'):
+                release.publish_gitee('1.6.3', 'v1.6.3', 'notes', 'master', False)
+        create.assert_not_called()
+
 
 class MirroredManagerTests(unittest.TestCase):
     def test_too_many_or_large_deltas_choose_full_and_report_full_size(self):
@@ -166,6 +225,18 @@ class MirroredManagerTests(unittest.TestCase):
              patch.object(velopack, 'UpdateManager') as native:
             self.assertIs(updater.create_manager(0), native.return_value)
             mirrors.assert_not_called()
+
+    def test_mirrored_update_manager_supports_cancellation(self):
+        with patch('app.updates.download.velopack.UpdateManager') as mock_cls:
+            mock_cls.return_value.get_update_pending_restart.return_value = None
+            mgr = MirroredUpdateManager('https://mirror.invalid/releases', ['https://mirror.invalid/releases'])
+            self.assertTrue(mgr.supports_cancel)
+            info = SimpleNamespace(
+                TargetFullRelease=SimpleNamespace(FileName='App-1.0.0-full.nupkg', Size=100, SHA256='0' * 64),
+                DeltasToTarget=[],
+            )
+            with self.assertRaises(InterruptedError):
+                mgr.download_updates(info, cancelled=lambda: True)
 
 
 @contextmanager
